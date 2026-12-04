@@ -14,9 +14,18 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from types import FrameType
 
+from review_assistant.audit import (
+    DEFAULT_BOT,
+    DEFAULT_LIMIT,
+    AuditError,
+    AuditScope,
+    read_repos,
+    run_audit,
+)
 from review_assistant.config import ConfigError, ReviewerConfig, load_config
 from review_assistant.daemon import PER_PULL_ERRORS, Daemon
 from review_assistant.github import (
@@ -32,6 +41,7 @@ from review_assistant.github import (
     take_write_token,
 )
 from review_assistant.hardening import HardeningError, make_non_dumpable
+from review_assistant.report import write_report
 from review_assistant.review import ReviewError, Workspace, agent_env, ensure_clone, review_pull_request
 from review_assistant.skill import SkillCheckoutError, checkout_skill
 from review_assistant.state import ReviewRecord, State, is_reviewed, load_state, save_state, state_key
@@ -40,6 +50,7 @@ REPO = "os-autoinst/openQA"
 REPO_URL = f"https://github.com/{REPO}.git"
 SKILL_SUBDIR = Path("skills") / "openqa"
 DEFAULT_CONFIG = Path("config/reviewer.yaml")
+DEFAULT_AUDIT_REPOS = Path("config/audit-repos.txt")
 DEFAULT_STATE = Path.home() / ".local/state/review-assistant/state.json"
 DEFAULT_SKILL_CACHE = Path.home() / ".cache/review-assistant/skills"
 ISOLATION_CHECK = Path("/opt/check-isolation.sh")
@@ -86,6 +97,14 @@ def _parser() -> argparse.ArgumentParser:
     check = commands.add_parser("check-isolation", help="check what the review agent can reach, inside the image")
     _add_shared_arguments(check)
     check.set_defaults(post=True)
+    audit = commands.add_parser("audit", help="audit the bot's posted reviews across repositories")
+    audit.add_argument(
+        "--since", type=date.fromisoformat, required=True, help="audit pull requests updated on or after this date"
+    )
+    audit.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="bot reviews to collect (default: 1000)")
+    audit.add_argument("--repos-file", type=Path, default=DEFAULT_AUDIT_REPOS, help="one repository per line")
+    audit.add_argument("--out", type=Path, required=True, help="directory for audit.json and audit.md")
+    audit.add_argument("--bot", default=DEFAULT_BOT, help="login whose reviews are audited")
     return parser
 
 
@@ -196,6 +215,15 @@ def _daemon(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _audit(args: argparse.Namespace) -> int:
+    scope = AuditScope(since=args.since, limit=args.limit, bot=args.bot)
+    audit = run_audit(take_read_token(os.environ), read_repos(args.repos_file), scope)
+    write_report(audit, args.out)
+    for result in audit.unreadable:
+        sys.stderr.write(f"error: {result.repo} is unreadable: {result.error}\n")
+    return EXIT_FAILED if audit.unreadable else EXIT_OK
+
+
 def _check_isolation(args: argparse.Namespace) -> int:
     if not ISOLATION_CHECK.is_file():
         sys.stderr.write(f"error: {ISOLATION_CHECK} not found; check-isolation runs inside the image\n")
@@ -212,6 +240,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "run": _run,
     "daemon": _daemon,
     "check-isolation": _check_isolation,
+    "audit": _audit,
 }
 
 
@@ -222,6 +251,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         make_non_dumpable()
         return _COMMANDS[args.command](args)
-    except (GitHubError, HardeningError, ConfigError, SkillCheckoutError, ReviewError) as error:
+    except (GitHubError, HardeningError, ConfigError, SkillCheckoutError, ReviewError, AuditError) as error:
         sys.stderr.write(f"error: {error}\n")
         return EXIT_USAGE

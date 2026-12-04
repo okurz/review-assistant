@@ -35,6 +35,15 @@ No openQA clone setup is needed: each run clones the repository shallow into its
   agent cannot read them. The agent can read the ADC (accepted risk, D21); reviews carrying a token or credential
   pattern are refused before they are posted, and token values are redacted from log lines.
 
+## Audit
+
+`review-assistant audit --since 2026-09-04 --repos-file config/audit-repos.txt --out <dir>` reads, with the
+read-only token, the reviews the bot posted on pull requests updated since the date for every repository in the
+file. It writes `audit.json` (normalized rows, exclusion buckets and counts) and `audit.md` (flaw counts F1..F10,
+window and repository list); flaw counts that need the ledgers or cycle logs are marked as not in this audit. A
+repository it cannot read is named in both files and the command exits 1 after auditing the other repositories.
+`--limit` bounds the collected bot reviews (default 1000), `--bot` the audited login (default `os-autoinst-review`).
+
 ## Rollback
 
 1. `systemctl --user disable --now review-assistant.timer`
