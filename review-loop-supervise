@@ -1,0 +1,167 @@
+#!/bin/bash
+# Keep the review loop fed: run N overlap-free shard batches of review-bot-batch --watch and replace
+# a shard that stopped making progress, so a census that dies on a transient HTTP 502 costs one
+# cycle instead of one 20-minute interval.
+#
+# Usage: review-loop-supervise [MINUTES] [-R REPO]... [REPO...]
+#   REVIEW_LOOP_SHARDS  parallel shard batches (default 3). Shards are residue classes of PR
+#                       numbers, so two shards can never pick the same PR.
+#   REVIEW_LOOP_LOG     where the shard output is appended (default ~/.cache/review-bot/cycle.log,
+#                       outside /tmp so a reboot keeps the history); the user service sets the same
+#                       path, so a manual run and the service share one log.
+#   REVIEW_LOOP_PIDFILE where the per-shard pid files live (default /tmp/slice.pid); a second
+#                       supervisor must pick its own prefix, or it stops the first one's shards.
+# Defaults: 45 minutes on the loop session's repo set; ``0`` means no deadline, so a supervisor
+# service can own the loop until it is stopped. Keeps one pid per shard in /tmp/slice.pid.<n> and
+# never edits review-bot-batch.
+set -u
+minutes="${1:-45}"
+shift || true
+# A repo may be given bare or as `-R owner/repo`, so the call looks like review-bot-batch's own.
+repos=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -R|--repo)
+            shift
+            [ $# -gt 0 ] && repos+=("$1")
+            ;;
+        *) repos+=("$1") ;;
+    esac
+    shift
+done
+if [ ${#repos[@]} -eq 0 ]; then
+    repos=(openSUSE/Mojo-IOLoop-ReadWriteProcess openSUSE/qem-bot openSUSE/backlogger
+           openSUSE/qem-dashboard openSUSE/git-sha-verify openSUSE/mtui)
+fi
+shards="${REVIEW_LOOP_SHARDS:-3}"
+pidfile="${REVIEW_LOOP_PIDFILE:-/tmp/slice.pid}"
+log="${REVIEW_LOOP_LOG:-${HOME}/.cache/review-bot/cycle.log}"
+log_dir=/var/tmp/review-bot
+mkdir -p "$(dirname "$log")" "$log_dir"
+
+# The shim retries a census page that GitHub answered with a transient 5xx (plan 011 T1) without
+# editing review-bot-batch: it only touches read-only `api graphql` calls and mutations pass through.
+# The batch resolves the shim beside itself, so the override has to name it; PATH alone never did.
+shim="${HOME}/bin/review-loop-shim"
+
+# A shard is busy while its batch process is alive at all. Treating a childless python as replaceable
+# launched a second batch for the same shard index, and both posted a review on one head seconds
+# apart (openSUSE/qem-bot#699, 2026-12-03T13:12Z). The batch retries the census itself and sleeps
+# 300 s between cycles, so a live process is never worth replacing.
+busy() {
+    local n="$1" pid
+    pid=$(cat "${pidfile}.${n}" 2>/dev/null) || return 1
+    kill -0 "$pid" 2>/dev/null && return 0
+    # A batch whose parent died keeps running: a live pgrep hit for this shard counts as busy too.
+    pgrep -f "review-bot-batch .*--shard ${n}/${shards} " > /dev/null 2>&1
+}
+
+# Print the ledger's occupancy of the review window and exit 0 when it is exhausted.
+quota_state() {
+    local script cap hours ledger
+    script=$(command -v review-bot-batch) || return 1
+    cap=$(sed -n 's/^QUOTA_GLOBAL = \([0-9][0-9]*\).*/\1/p' "$script" | head -1)
+    hours=$(sed -n 's/^QUOTA_WINDOW_HOURS = \([0-9][0-9]*\).*/\1/p' "$script" | head -1)
+    ledger="${HOME}/.cache/review-bot/waits.csv"
+    [ -n "$cap" ] && [ -n "$hours" ] && [ -f "$ledger" ] || return 1
+    python3 - "$ledger" "$cap" "$hours" <<'PY'
+import datetime
+import sys
+
+# The cap counts posted reviews, exactly like review-bot-batch: only a v3 row with the ok outcome
+# posted one, and a v1/v2 row predates the outcome column.
+ledger, cap, hours = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+now = datetime.datetime.now(datetime.UTC)
+posted = 0
+for line in open(ledger, encoding="utf-8"):
+    if line.startswith("#") or not line.strip():
+        continue
+    fields = line.split(",")
+    if len(fields) != 8 or fields[7].strip() != "ok":
+        continue
+    try:
+        stamp = datetime.datetime.fromisoformat(fields[0])
+    except ValueError:
+        continue
+    if (now - stamp).total_seconds() < hours * 3600:
+        posted += 1
+print(f"{posted}/{cap} posted reviews in {hours}h")
+sys.exit(0 if posted >= cap else 1)
+PY
+}
+
+# Pids this supervisor launched: only those are stopped, so a second instance cannot kill shards it
+# does not own just because it shares the pid file prefix.
+declare -A mine=()
+
+launch() {
+    local n="$1" repo_args=()
+    for r in "${repos[@]}"; do repo_args+=(-R "$r"); done
+    # One lock per shard, held for the life of the batch: even a manual start cannot duplicate a
+    # shard, which is what makes two batches review the same pull request.
+    setsid nohup env PATH="${shim}:${PATH}" REVIEW_BOT_GH_AS_BOT="${shim}/gh-as-bot" timeout -s TERM 7200 \
+        flock -n "${pidfile}.${n}.lock" \
+        review-bot-batch --owner os-autoinst "${repo_args[@]}" \
+        --shard "${n}/${shards}" --limit 10 --runner pi --model qwen4-35b-a3b \
+        --timeout 1200 --watch --log-dir "$log_dir" >> "$log" 2>&1 &
+    echo $! > "${pidfile}.${n}"
+    mine[$n]=$!
+}
+
+# A shard runs in its own session, so killing the supervisor alone leaves it orphaned and a restart
+# then runs two batches over the same scope. Stop every shard this supervisor launched on a signal;
+# the deadline exit below deliberately leaves them running.
+stop_shards() {
+    local n pid
+    for n in "${!mine[@]}"; do
+        pid="${mine[$n]}"
+        kill -TERM -- -"$pid" 2>/dev/null
+        [ "$(cat "${pidfile}.${n}" 2>/dev/null)" = "$pid" ] && rm -f "${pidfile}.${n}"
+    done
+    echo "supervisor stopped at $(date +%H:%M), ${#mine[@]} shard(s) of this instance terminated"
+    exit 0
+}
+trap stop_shards TERM INT
+
+# bash runs a trap only after the foreground command returns, and a plain `sleep 1200` would swallow a
+# TERM for up to twenty minutes; waiting on a background child lets the trap fire at once.
+nap() {
+    sleep "$1" &
+    wait $!
+}
+
+if [ "$minutes" -gt 0 ] 2>/dev/null; then
+    deadline=$(( $(date +%s) + minutes * 60 ))
+else
+    # No deadline: the shards keep being replaced until something stops the supervisor.
+    deadline=""
+fi
+started=$(date +%H:%M)
+launches=0
+replaced=0
+
+while [ -z "$deadline" ] || [ "$(date +%s)" -lt "$deadline" ]; do
+    if note=$(quota_state); then
+        echo "quota-blocked at $(date +%H:%M) (${note}), idling 1200s"
+        nap 1200
+        continue
+    fi
+    for n in $(seq 1 "$shards"); do
+        if busy "$n"; then
+            continue
+        fi
+        [ -f "${pidfile}.${n}" ] && replaced=$((replaced + 1))
+        launches=$((launches + 1))
+        launch "$n"
+    done
+    nap 60
+done
+
+running=0
+for n in $(seq 1 "$shards"); do busy "$n" && running=$((running + 1)); done
+span="${minutes}min"
+[ -n "$deadline" ] || span="unbounded since"
+echo "supervised ${span} ${started}: ${shards} shard(s), ${launches} launch(es), ${replaced} replacement(s), ${running} still running"
+printf 'totals:'
+for p in ok skip defer FAILED; do printf ' %s=%s' "$p" "$(grep -cE "^$p " "$log")"; done
+echo
