@@ -1,0 +1,56 @@
+{
+  "frozen": "2026-12-01",
+  "why": "open heads the bot has not reviewed, so both arms draft instead of one skipping; the class is the bot's last verdict on an earlier head, 'unreviewed' where it never reviewed, and 'cargo-uv'/'new-head' mark the Rust repo and a first-touch head the plan asks for",
+  "prs": [
+    {
+      "pr": "os-autoinst/openQA#8178",
+      "class": "blocking",
+      "note": "head febff9c8 not reviewed (bot's last verdict CHANGES_REQUESTED on an earlier head)"
+    },
+    {
+      "pr": "os-autoinst/openQA#8171",
+      "class": "approved",
+      "note": "head 1f746ac0 not reviewed (bot's last verdict APPROVED on an earlier head)"
+    },
+    {
+      "pr": "os-autoinst/openQA#8184",
+      "class": "new-head",
+      "note": "head e756057a not reviewed (bot's last verdict none on an earlier head)"
+    },
+    {
+      "pr": "os-autoinst/os-autoinst#2978",
+      "class": "blocking",
+      "note": "head 568c97e0 not reviewed (bot's last verdict CHANGES_REQUESTED on an earlier head)"
+    },
+    {
+      "pr": "os-autoinst/os-autoinst#2819",
+      "class": "blocking",
+      "note": "head 9caae513 not reviewed (bot's last verdict CHANGES_REQUESTED on an earlier head)"
+    },
+    {
+      "pr": "os-autoinst/os-autoinst-distri-opensuse#27438",
+      "class": "nits",
+      "note": "head bd75bbeb not reviewed (bot's last verdict COMMENTED on an earlier head)"
+    },
+    {
+      "pr": "openSUSE/mtui#945",
+      "class": "cargo-uv",
+      "note": "head 3a17bae9 not reviewed (bot's last verdict none on an earlier head)"
+    },
+    {
+      "pr": "openSUSE/mtui#944",
+      "class": "cargo-uv",
+      "note": "head 084ca21b not reviewed (bot's last verdict none on an earlier head)"
+    },
+    {
+      "pr": "openSUSE/qem-bot#735",
+      "class": "blocking",
+      "note": "head 832687ef not reviewed (bot's last verdict CHANGES_REQUESTED on an earlier head)"
+    },
+    {
+      "pr": "openSUSE/qem-bot#734",
+      "class": "approved",
+      "note": "head 2688f2f0 not reviewed (bot's last verdict APPROVED on an earlier head)"
+    }
+  ]
+}
