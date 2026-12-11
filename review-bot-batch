@@ -136,7 +136,7 @@ CENSUS_QUERY = """query($q: String!, $cursor: String) {
       commits(last: 1) { nodes { commit { committedDate } } }
       reviews(last: 100) { nodes { author { login } state submittedAt commit { oid } } }
       comments(last: 30) { nodes { author { login } createdAt } }
-      reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
+      reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
     } }
   }
 }"""
@@ -318,8 +318,10 @@ def census_scopes(owners: list[str], repos: list[str]) -> list[str]:
 def review_request_logins(node: dict[str, Any]) -> tuple[str, ...]:
     """Return the logins the review requests of one node name.
 
-    A team request carries a slug and no login, and the batch cannot tell whether the bot is a
-    member of that team without a lookup, so a team request asks nothing of this batch.
+    A team request carries no login, and the batch cannot tell whether the bot is a member of that
+    team without a lookup, so a team request asks nothing of this batch. The census asks only for
+    ``User.login``: reading a team's fields needs the ``read:org`` scope the bot's token lacks, and
+    an unrequested type still answers the node, just without a login.
     """
     nodes = (node.get("reviewRequests") or {}).get("nodes") or []
     logins = ((item.get("requestedReviewer") or {}).get("login") for item in nodes)
@@ -392,11 +394,12 @@ def parse_pr_spec(spec: str, repos: list[str]) -> tuple[str, int]:
 
 
 def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
-    """Read one PR's facts directly, so a fixed sample needs no census."""
-    fields = (
-        "number,title,author,isDraft,createdAt,updatedAt,headRefOid,additions,deletions,"
-        "reviews,comments,commits,reviewRequests"
-    )
+    """Read one PR's facts directly, so a fixed sample needs no census.
+
+    Review requests stay unread here: gh's query for them also asks for team fields the bot's
+    token cannot read, while the sample path reviews its PRs whatever their draft state.
+    """
+    fields = "number,title,author,isDraft,createdAt,updatedAt,headRefOid,additions,deletions,reviews,comments,commits"
     res = run([gh_as_bot(), "pr", "view", str(number), "-R", repo, "--json", fields])
     if res.returncode != 0:
         msg = f"cannot read {repo}#{number}: {res.stderr.strip()}"
@@ -417,9 +420,6 @@ def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
         "commits": {"nodes": [{"commit": commits[-1]}]} if commits else {"nodes": []},
         "reviews": {"nodes": view.get("reviews") or []},
         "comments": {"nodes": view.get("comments") or []},
-        "reviewRequests": {
-            "nodes": [{"requestedReviewer": request} for request in view.get("reviewRequests") or []]
-        },
     }
     return facts_from_node(node, login)
 

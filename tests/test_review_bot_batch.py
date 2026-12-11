@@ -88,11 +88,11 @@ def test_census_scopes_cover_owners_and_repos(sut):
 
 
 def request_nodes(*, logins: tuple[str, ...] = (), teams: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Build the reviewRequests connection of a census node from user logins and team slugs."""
+    """Build the reviewRequests connection of a census node: logins, and team requests without a field."""
     return {
         "nodes": [
             *({"requestedReviewer": {"login": login}} for login in logins),
-            *({"requestedReviewer": {"slug": team}} for team in teams),
+            *({"requestedReviewer": {}} for _team in teams),
         ]
     }
 
@@ -1848,27 +1848,6 @@ def test_facts_for_pr_reads_one_pull_request(sut, fake_subprocess):
     assert facts.additions == 10
     assert facts.changed_lines == 12
     assert facts.bot_reviews == (sut.BotReview("APPROVED", "abc1234", ""),)
-    assert facts.requested_reviewers == ()
-
-
-def test_facts_for_pr_reads_the_requested_reviewers(sut, fake_subprocess):
-    view = {
-        "number": 7,
-        "author": {"login": "okurz"},
-        "isDraft": True,
-        "headRefOid": "abc1234",
-        "reviewRequests": [
-            {"__typename": "User", "login": "os-autoinst-review"},
-            {"__typename": "Team", "slug": "reviewers"},
-        ],
-        "commits": [{"committedDate": "2026-11-01T12:00:00Z"}],
-    }
-    fake_subprocess.on([sut.gh_as_bot(), "pr", "view"], stdout=json.dumps(view))
-
-    facts = sut.facts_for_pr("os-autoinst/openQA", 7, "os-autoinst-review")
-
-    assert facts.requested_reviewers == ("os-autoinst-review",)
-    assert "reviewRequests" in fake_subprocess.commands([sut.gh_as_bot(), "pr", "view"])[0][-1]
 
 
 def test_facts_for_pr_reports_a_read_failure(sut, fake_subprocess):
