@@ -282,25 +282,39 @@ def still_blocked(bot: list[tuple[str, str]]) -> bool:
 
 def blocked_on_head(bot: list[tuple[str, str]], head: str) -> bool:
     """Return whether the bot's block covers this head, so a re-review can only comment."""
-    return still_blocked(bot) and next((commit for state, commit in reversed(bot) if state != "COMMENTED"), "") == head
+    return (
+        still_blocked(bot)
+        and next(
+            (commit for state, commit in reversed(bot) if state != "COMMENTED"), ""
+        )
+        == head
+    )
 
 
 def gh_as_bot() -> str:
     """Return the bot shim to exec: the env override, else the one this repository ships."""
-    return os.environ.get(GH_AS_BOT_ENV) or str(Path(__file__).resolve().parent / "gh-as-bot")
+    return os.environ.get(GH_AS_BOT_ENV) or str(
+        Path(__file__).resolve().parent / "gh-as-bot"
+    )
 
 
 def run(
     cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run a command and capture its output without raising on failure."""
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False, env=env)
+    return subprocess.run(
+        cmd, cwd=cwd, capture_output=True, text=True, check=False, env=env
+    )
 
 
 def bot_login() -> str:
     """Return the review bot login, falling back to the known identity."""
     res = run([gh_as_bot(), "api", "user", "--jq", ".login"])
-    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else BOT_FALLBACK
+    return (
+        res.stdout.strip()
+        if res.returncode == 0 and res.stdout.strip()
+        else BOT_FALLBACK
+    )
 
 
 def parse_github_repo(url: str) -> str | None:
@@ -346,7 +360,9 @@ def latest_human_activity(node: dict[str, Any], login: str) -> str:
 def facts_from_node(node: dict[str, Any], login: str) -> PrFacts:
     """Build the facts of one census node, keeping only the reviews of ``login`` as the bot's own."""
     reviews = [
-        review for review in (node.get("reviews") or {}).get("nodes") or [] if review.get("state") in REVIEW_STATES
+        review
+        for review in (node.get("reviews") or {}).get("nodes") or []
+        if review.get("state") in REVIEW_STATES
     ]
     logins = [(review.get("author") or {}).get("login", "") for review in reviews]
     author = (node.get("author") or {}).get("login", "")
@@ -372,7 +388,13 @@ def facts_from_node(node: dict[str, Any], login: str) -> PrFacts:
             if who == login
         ),
         human_activity_at=latest_human_activity(node, login),
-        human_reviewers=len({who for who in logins if who not in {login, author} and not who.endswith("[bot]")}),
+        human_reviewers=len(
+            {
+                who
+                for who in logins
+                if who not in {login, author} and not who.endswith("[bot]")
+            }
+        ),
         additions=int(node.get("additions") or 0),
         deletions=int(node.get("deletions") or 0),
         author_association=node.get("authorAssociation") or "",
@@ -430,17 +452,19 @@ def fetch_census(owners: list[str], repos: list[str], login: str) -> list[PrFact
     for search in census_scopes(owners, repos):
         cursor = ""
         while True:
-            res = run([
-                gh_as_bot(),
-                "api",
-                "graphql",
-                "-f",
-                f"query={CENSUS_QUERY}",
-                "-f",
-                f"q={search}",
-                "-f",
-                f"cursor={cursor}",
-            ])
+            res = run(
+                [
+                    gh_as_bot(),
+                    "api",
+                    "graphql",
+                    "-f",
+                    f"query={CENSUS_QUERY}",
+                    "-f",
+                    f"q={search}",
+                    "-f",
+                    f"cursor={cursor}",
+                ]
+            )
             if res.returncode != 0:
                 msg = f"census failed for {search}: {res.stderr.strip()}"
                 raise RuntimeError(msg)
@@ -475,7 +499,9 @@ def stamp_hours_ago(hours: int) -> str:
     return (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def review_counts(path: Path, *, hours: int = QUOTA_WINDOW_HOURS) -> tuple[dict[tuple[str, int], int], int, int]:
+def review_counts(
+    path: Path, *, hours: int = QUOTA_WINDOW_HOURS
+) -> tuple[dict[tuple[str, int], int], int, int]:
     """Count posted reviews per PR and in total, and every session, over the last ``hours``.
 
     Only a v3 row whose outcome is ``ok`` posted a review; a v1/v2 row predates the outcome column and
@@ -492,7 +518,10 @@ def review_counts(path: Path, *, hours: int = QUOTA_WINDOW_HOURS) -> tuple[dict[
         if not line or line.startswith("#"):
             continue
         fields = line.split(",")
-        if len(fields) not in {WAIT_COLUMNS_V1, WAIT_COLUMNS_V2, WAIT_COLUMNS_V3} or fields[0] < cutoff:
+        if (
+            len(fields) not in {WAIT_COLUMNS_V1, WAIT_COLUMNS_V2, WAIT_COLUMNS_V3}
+            or fields[0] < cutoff
+        ):
             continue
         try:
             key = (fields[1], int(fields[2]))
@@ -505,7 +534,9 @@ def review_counts(path: Path, *, hours: int = QUOTA_WINDOW_HOURS) -> tuple[dict[
     return counts, posted, attempts
 
 
-def quota_reason(counts: dict[tuple[str, int], int], cand: Candidate, changed_lines: int) -> str:
+def quota_reason(
+    counts: dict[tuple[str, int], int], cand: Candidate, changed_lines: int
+) -> str:
     """Return why this PR must wait for the window to pass, or an empty string."""
     if counts.get((cand.repo, cand.number), 0) >= QUOTA_PER_PR:
         return f"{QUOTA_PER_PR} reviews in {QUOTA_WINDOW_HOURS}h"
@@ -551,35 +582,43 @@ def obligation(facts: PrFacts, *, cutoff: str) -> tuple[str, str] | None:
 
 def pr_state(cand: Candidate, login: str) -> PrState:
     """Read the head sha and the bot's reviews of one PR."""
-    view = run([
-        gh_as_bot(),
-        "pr",
-        "view",
-        str(cand.number),
-        "-R",
-        cand.repo,
-        "--json",
-        "headRefOid",
-        "--jq",
-        ".headRefOid",
-    ])
+    view = run(
+        [
+            gh_as_bot(),
+            "pr",
+            "view",
+            str(cand.number),
+            "-R",
+            cand.repo,
+            "--json",
+            "headRefOid",
+            "--jq",
+            ".headRefOid",
+        ]
+    )
     if view.returncode != 0:
         msg = f"cannot read head of {cand.repo}#{cand.number}: {view.stderr.strip()}"
         raise RuntimeError(msg)
     head = view.stdout.strip()
-    reviews = run([
-        gh_as_bot(),
-        "api",
-        "--paginate",
-        f"repos/{cand.repo}/pulls/{cand.number}/reviews?per_page=100",
-        "--jq",
-        JQ_REVIEWS,
-    ])
+    reviews = run(
+        [
+            gh_as_bot(),
+            "api",
+            "--paginate",
+            f"repos/{cand.repo}/pulls/{cand.number}/reviews?per_page=100",
+            "--jq",
+            JQ_REVIEWS,
+        ]
+    )
     if reviews.returncode != 0:
         msg = f"cannot read reviews of {cand.repo}#{cand.number}: {reviews.stderr.strip()}"
         raise RuntimeError(msg)
     entries = [line.split("\t") for line in reviews.stdout.splitlines()]
-    entries = [entry for entry in entries if len(entry) == REVIEW_ENTRY_FIELDS and entry[1] in REVIEW_STATES]
+    entries = [
+        entry
+        for entry in entries
+        if len(entry) == REVIEW_ENTRY_FIELDS and entry[1] in REVIEW_STATES
+    ]
     bot = [(state, commit) for user, state, commit in entries if user == login]
     return PrState(
         head=head,
@@ -589,18 +628,24 @@ def pr_state(cand: Candidate, login: str) -> PrState:
     )
 
 
-PENDING_RUN_STATES = frozenset({"action_required", "queued", "in_progress", "waiting", "requested", "pending"})
+PENDING_RUN_STATES = frozenset(
+    {"action_required", "queued", "in_progress", "waiting", "requested", "pending"}
+)
 
 
 def head_runs(repo: str, head: str) -> list[dict[str, Any]]:
     """Return the workflow runs of one head commit; an unreadable answer counts as none."""
-    res = run([gh_as_bot(), "api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"])
+    res = run(
+        [gh_as_bot(), "api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"]
+    )
     if res.returncode != 0:
         return []
     return list(json.loads(res.stdout or "{}").get("workflow_runs") or [])
 
 
-def checks_pending(runs: list[dict[str, Any]], *, pr_workflows: frozenset[str] = frozenset({"ci"})) -> bool:
+def checks_pending(
+    runs: list[dict[str, Any]], *, pr_workflows: frozenset[str] = frozenset({"ci"})
+) -> bool:
     """Tell whether a head still waits on CI that a human has not yet released or that has not finished.
 
     A run held for approval shows as ``action_required`` and produces no check run, so the check rollup
@@ -608,7 +653,11 @@ def checks_pending(runs: list[dict[str, Any]], *, pr_workflows: frozenset[str] =
     """
     if not any(run.get("name") in pr_workflows for run in runs):
         return True
-    return any(run.get("status") in PENDING_RUN_STATES or run.get("conclusion") == "action_required" for run in runs)
+    return any(
+        run.get("status") in PENDING_RUN_STATES
+        or run.get("conclusion") == "action_required"
+        for run in runs
+    )
 
 
 def skip_key(repo: str, number: int) -> str:
@@ -658,7 +707,9 @@ def load_skips(path: Path) -> dict[str, str]:
 def save_skips(path: Path, skips: dict[str, str]) -> None:
     """Persist the skip heads so the next cycle does not ask the same question."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(skips, indent=0, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(skips, indent=0, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def load_deferrals(path: Path) -> dict[str, dict[str, Any]]:
@@ -671,43 +722,67 @@ def load_deferrals(path: Path) -> dict[str, dict[str, Any]]:
         return {}
     kept: dict[str, dict[str, Any]] = {}
     for key, row in data.items():
-        if not (isinstance(row, dict) and isinstance(row.get("head"), str) and isinstance(row.get("at"), str)):
+        if not (
+            isinstance(row, dict)
+            and isinstance(row.get("head"), str)
+            and isinstance(row.get("at"), str)
+        ):
             continue
         count = row.get("count", 1)
-        kept[key] = {"head": row["head"], "at": row["at"], "count": count if isinstance(count, int) else 1}
+        kept[key] = {
+            "head": row["head"],
+            "at": row["at"],
+            "count": count if isinstance(count, int) else 1,
+        }
     return kept
 
 
 def save_deferrals(path: Path, deferrals: dict[str, dict[str, Any]]) -> None:
     """Persist the deferrals so a restarted watch does not re-review a held head at once."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(deferrals, indent=0, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(deferrals, indent=0, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
-def record_deferral(path: Path, cand: Candidate, state: PrState, deferrals: dict[str, dict[str, Any]]) -> None:
+def record_deferral(
+    path: Path, cand: Candidate, state: PrState, deferrals: dict[str, dict[str, Any]]
+) -> None:
     """Remember that CI held this head; the cooldown in ``owed_work`` keeps it from a session every cycle."""
     key = skip_key(cand.repo, cand.number)
     previous = deferrals.get(key) or {}
-    count = int(previous.get("count", 0)) + 1 if previous.get("head") == state.head else 1
+    count = (
+        int(previous.get("count", 0)) + 1 if previous.get("head") == state.head else 1
+    )
     deferrals[key] = {"head": state.head, "at": stamp_now(), "count": count}
     save_deferrals(path, deferrals)
 
 
-def deferral_active(row: dict[str, Any] | None, head: str, *, now: datetime, cooldown: float) -> bool:
+def deferral_active(
+    row: dict[str, Any] | None, head: str, *, now: datetime, cooldown: float
+) -> bool:
     """Tell whether a deferred head is still inside its cooldown; a new head or an old stamp is not."""
     if row is None or row["head"] != head:
         return False
     return (now - parse_stamp(row["at"])).total_seconds() < cooldown
 
 
-def record_skip(path: Path, cand: Candidate, state: PrState, skips: dict[str, str]) -> None:
+def record_skip(
+    path: Path, cand: Candidate, state: PrState, skips: dict[str, str]
+) -> None:
     """Remember that this head needs no review; a new head or a human's answer makes it eligible again."""
     skips[skip_key(cand.repo, cand.number)] = f"{state.head}@{stamp_now()}"
     save_skips(path, skips)
 
 
 def record_wait(
-    path: Path, cand: Candidate, owed: tuple[str, str], *, cycle: str, outcome: str = "ok", now: str = ""
+    path: Path,
+    cand: Candidate,
+    owed: tuple[str, str],
+    *,
+    cycle: str,
+    outcome: str = "ok",
+    now: str = "",
 ) -> float:
     """Append one session to the latency ledger and return how long the PR waited."""
     seconds = wait_seconds(owed[1], now=now)
@@ -729,7 +804,10 @@ def trim_waits(path: Path, *, keep: int = 0) -> None:
     if len(rows) <= MAX_WAIT_ROWS:
         return
     header = [line for line in lines if line.startswith("#")]
-    path.write_text("\n".join([*header, *rows[-(keep or MAX_WAIT_ROWS // 2) :]]) + "\n", encoding="utf-8")
+    path.write_text(
+        "\n".join([*header, *rows[-(keep or MAX_WAIT_ROWS // 2) :]]) + "\n",
+        encoding="utf-8",
+    )
 
 
 def parse_wait(line: str) -> Wait | None:
@@ -781,7 +859,9 @@ def latency_report(waits: list[Wait]) -> str:
         if summary is None:
             parts.append(f"{class_name} none")
         elif class_name == "C4":
-            parts.append(f"C4 {throughput(waits, class_name):.1f}/cycle n={summary.count}")
+            parts.append(
+                f"C4 {throughput(waits, class_name):.1f}/cycle n={summary.count}"
+            )
         else:
             worst = format_wait(summary.max_seconds)
             typical = format_wait(summary.p95_seconds)
@@ -789,7 +869,9 @@ def latency_report(waits: list[Wait]) -> str:
     return " · ".join(parts)
 
 
-def breaches(waits: list[Wait], *, targets: dict[str, float] | None = None) -> list[str]:
+def breaches(
+    waits: list[Wait], *, targets: dict[str, float] | None = None
+) -> list[str]:
     """Name every class that misses its target, and the empty sample that proves nothing."""
     targets = LATENCY_TARGETS if targets is None else targets
     if not waits:
@@ -798,7 +880,9 @@ def breaches(waits: list[Wait], *, targets: dict[str, float] | None = None) -> l
     for class_name, target in targets.items():
         summary = latency(waits, class_name)
         if summary and summary.max_seconds > target:
-            problems.append(f"{class_name} max wait {format_wait(summary.max_seconds)} exceeds {format_wait(target)}")
+            problems.append(
+                f"{class_name} max wait {format_wait(summary.max_seconds)} exceeds {format_wait(target)}"
+            )
     served = throughput(waits, "C4")
     if served < C4_PER_CYCLE:
         problems.append(f"C4 serves {served:.1f} per cycle, target {C4_PER_CYCLE:.0f}")
@@ -858,7 +942,9 @@ def owed_work(
     owed: dict[tuple[str, int], tuple[str, str]] = {}
     clock = now or datetime.now(UTC)
     for facts in found:
-        if facts.author == login or (not include_bots and facts.author.endswith("[bot]")):
+        if facts.author == login or (
+            not include_bots and facts.author.endswith("[bot]")
+        ):
             continue
         if facts.is_draft and login not in facts.requested_reviewers:
             continue
@@ -871,12 +957,18 @@ def owed_work(
         if not recheck and skip and skip_holds(facts, skip):
             continue
         held = (deferrals or {}).get(skip_key(facts.repo, facts.number))
-        if not recheck and deferral_active(held, state.head, now=clock, cooldown=cooldown):
+        if not recheck and deferral_active(
+            held, state.head, now=clock, cooldown=cooldown
+        ):
             continue
-        due = obligation(facts, cutoff=cutoff) or (("C5", facts.updated_at) if recheck else None)
+        due = obligation(facts, cutoff=cutoff) or (
+            ("C5", facts.updated_at) if recheck else None
+        )
         if due:
             owed[facts.repo, facts.number] = due
-    return [facts.candidate for facts in found if (facts.repo, facts.number) in owed], owed
+    return [
+        facts.candidate for facts in found if (facts.repo, facts.number) in owed
+    ], owed
 
 
 def group_by_class(
@@ -927,12 +1019,28 @@ def select_owed(
     offsets: dict[str, int] = {}
     urgent = max(0, limit - min(held, limit // 2))
     for class_name in ("C1", "C2"):
-        take_class(by_class, offsets, chosen, class_name=class_name, count=max(0, urgent - len(chosen)), limit=limit)
+        take_class(
+            by_class,
+            offsets,
+            chosen,
+            class_name=class_name,
+            count=max(0, urgent - len(chosen)),
+            limit=limit,
+        )
     for class_name, count in reserves.items():
-        take_class(by_class, offsets, chosen, class_name=class_name, count=count, limit=limit)
+        take_class(
+            by_class, offsets, chosen, class_name=class_name, count=count, limit=limit
+        )
     for class_name in CLASS_ORDER:
-        take_class(by_class, offsets, chosen, class_name=class_name, count=limit, limit=limit)
-    chosen.sort(key=lambda cand: (CLASS_ORDER.index(owed[cand.repo, cand.number][0]), owed[cand.repo, cand.number][1]))
+        take_class(
+            by_class, offsets, chosen, class_name=class_name, count=limit, limit=limit
+        )
+    chosen.sort(
+        key=lambda cand: (
+            CLASS_ORDER.index(owed[cand.repo, cand.number][0]),
+            owed[cand.repo, cand.number][1],
+        )
+    )
     return chosen
 
 
@@ -951,7 +1059,9 @@ def discover_checkouts(roots: list[Path] | tuple[Path, ...]) -> dict[str, Path]:
     return found
 
 
-def ensure_checkout(repo: str, checkouts: dict[str, Path], cache: Path, *, allow_clone: bool) -> Path:
+def ensure_checkout(
+    repo: str, checkouts: dict[str, Path], cache: Path, *, allow_clone: bool
+) -> Path:
     """Return a local checkout for the repo, cloning into the cache if allowed."""
     if repo in checkouts:
         return checkouts[repo]
@@ -962,7 +1072,16 @@ def ensure_checkout(repo: str, checkouts: dict[str, Path], cache: Path, *, allow
         msg = f"no local checkout for {repo} (use without --no-clone to clone)"
         raise RuntimeError(msg)
     target.parent.mkdir(parents=True, exist_ok=True)
-    res = run(["git", "clone", "--filter=blob:none", "--no-checkout", f"https://github.com/{repo}.git", str(target)])
+    res = run(
+        [
+            "git",
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            f"https://github.com/{repo}.git",
+            str(target),
+        ]
+    )
     if res.returncode != 0:
         msg = f"cannot clone {repo}: {res.stderr.strip()}"
         raise RuntimeError(msg)
@@ -971,18 +1090,41 @@ def ensure_checkout(repo: str, checkouts: dict[str, Path], cache: Path, *, allow
 
 def fetch_pr_head(checkout: Path, number: int) -> None:
     """Fetch the PR head ref so the review session can create a worktree from it."""
-    res = run(["git", "-C", str(checkout), "fetch", "--no-tags", "origin", f"refs/pull/{number}/head"])
+    res = run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "fetch",
+            "--no-tags",
+            "origin",
+            f"refs/pull/{number}/head",
+        ]
+    )
     if res.returncode != 0:
         msg = f"cannot fetch PR head for #{number}: {res.stderr.strip()}"
         raise RuntimeError(msg)
 
 
-def create_worktree(checkout: Path, cand: Candidate, *, root: Path = WORKTREE_ROOT) -> Path:
+def create_worktree(
+    checkout: Path, cand: Candidate, *, root: Path = WORKTREE_ROOT
+) -> Path:
     """Add a detached worktree at the fetched PR head and return where it is."""
     path = root / cand.slug
     if path.exists():
         remove_worktree(checkout, path)
-    res = run(["git", "-C", str(checkout), "worktree", "add", "--detach", str(path), "FETCH_HEAD"])
+    res = run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "worktree",
+            "add",
+            "--detach",
+            str(path),
+            "FETCH_HEAD",
+        ]
+    )
     if res.returncode != 0:
         msg = f"cannot create a worktree for #{cand.number}: {res.stderr.strip()}"
         raise RuntimeError(msg)
@@ -995,10 +1137,30 @@ def remove_worktree(checkout: Path, path: Path) -> None:
     A session that locked its worktree, or died mid-write, must not leave a registration that the
     workspace check then reports as a changed checkout.
     """
-    run(["git", "-C", str(checkout), "worktree", "remove", "--force", "--force", str(path)])
+    run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "worktree",
+            "remove",
+            "--force",
+            "--force",
+            str(path),
+        ]
+    )
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
-    admin = run(["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    admin = run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ]
+    )
     if admin.returncode == 0:
         stale = Path(admin.stdout.strip()) / "worktrees" / path.name
         if stale.exists():
@@ -1008,7 +1170,9 @@ def remove_worktree(checkout: Path, path: Path) -> None:
 
 def bwrap_runner() -> str:
     """Return the sandbox wrapper that runs a session under bwrap."""
-    return shutil.which("pi-review-bwrap") or str(Path.home() / "bin" / "pi-review-bwrap")
+    return shutil.which("pi-review-bwrap") or str(
+        Path.home() / "bin" / "pi-review-bwrap"
+    )
 
 
 def review_command(
@@ -1026,13 +1190,21 @@ def review_command(
     handover: Path | None = None,
 ) -> list[str]:
     """Build the nested review invocation for one PR with the selected runner."""
-    mode = f"--handover {handover}" if handover is not None else ("--dry-run" if dry_run else "--post")
+    mode = (
+        f"--handover {handover}"
+        if handover is not None
+        else ("--dry-run" if dry_run else "--post")
+    )
     # The unattended session runs no command from the PR: the diff decides, never an execution.
     suffix = " --comment" if comment_only else ""
     suffix += " --no-test-run"
     extra = extra_args or []
     if runner == "opencode":
-        flags = [*(["--auto"] if auto else []), *(["-m", model] if model else []), *extra]
+        flags = [
+            *(["--auto"] if auto else []),
+            *(["-m", model] if model else []),
+            *extra,
+        ]
         return [
             "opencode",
             "run",
@@ -1044,7 +1216,13 @@ def review_command(
             f"{cand.url} {mode}{suffix}",
         ]
     flags = [*(["--model", model] if model else []), *extra]
-    inner = ["pi", "--no-mcp", *flags, "-p", f"/review-as-bot {cand.url} {mode}{suffix}"]
+    inner = [
+        "pi",
+        "--no-mcp",
+        *flags,
+        "-p",
+        f"/review-as-bot {cand.url} {mode}{suffix}",
+    ]
     if runner != "bwrap":
         return inner
     if out_dir is None or worktree is None:
@@ -1078,7 +1256,9 @@ def runner_env(
     ``REVIEW_ASSISTANT_*``, ``GH_*``, ``GITHUB_*``, ``AWS_*``, ``GOOGLE_*``, ``SSH_AUTH_SOCK``,
     ``KRB5CCNAME`` and ``GPG_AGENT_INFO`` stay out because no allowlist entry names them.
     """
-    env = {name: os.environ[name] for name in RUNNER_ENV_ALLOWLIST if name in os.environ}
+    env = {
+        name: os.environ[name] for name in RUNNER_ENV_ALLOWLIST if name in os.environ
+    }
     env["REVIEW_BOT_HANDOVER"] = str(out_dir)
     if worktree is not None:
         env["REVIEW_BOT_WORKTREE"] = str(worktree)
@@ -1116,7 +1296,9 @@ def withheld_reason(output: str) -> str:
     """Return the reason a session printed with its withheld marker, else an empty string."""
     for line in output.splitlines():
         if WITHHELD_MARKER in line:
-            text = line.split(WITHHELD_MARKER, 1)[1].strip().strip("-").strip().strip("()")
+            text = (
+                line.split(WITHHELD_MARKER, 1)[1].strip().strip("-").strip().strip("()")
+            )
             return text.partition(",")[2].strip() or "claim gate refused the body"
     return "claim gate refused the body"
 
@@ -1260,7 +1442,9 @@ def reply_args(cand: Candidate, reply: dict[str, Any]) -> list[str]:
     ]
 
 
-def review_payload(cand: Candidate, event: str, body: str, inline: tuple[dict[str, Any], ...]) -> list[str]:
+def review_payload(
+    cand: Candidate, event: str, body: str, inline: tuple[dict[str, Any], ...]
+) -> list[str]:
     """Return the one API call that posts a review together with its inline comments."""
     args = [
         gh_as_bot(),
@@ -1288,21 +1472,25 @@ def review_payload(cand: Candidate, event: str, body: str, inline: tuple[dict[st
 def reply_landed(cand: Candidate, reply: dict[str, Any]) -> bool:
     """Return whether the reply is now the last comment of its thread."""
     if reply.get("comment"):
-        res = run([
+        res = run(
+            [
+                gh_as_bot(),
+                "api",
+                f"repos/{cand.repo}/pulls/comments/{reply.get('comment')}",
+                "--jq",
+                ".id",
+            ]
+        )
+        return res.returncode == 0 and bool(res.stdout.strip())
+    res = run(
+        [
             gh_as_bot(),
             "api",
-            f"repos/{cand.repo}/pulls/comments/{reply.get('comment')}",
+            f"repos/{cand.repo}/pulls/{cand.number}/comments/{reply.get('id')}/replies",
             "--jq",
-            ".id",
-        ])
-        return res.returncode == 0 and bool(res.stdout.strip())
-    res = run([
-        gh_as_bot(),
-        "api",
-        f"repos/{cand.repo}/pulls/{cand.number}/comments/{reply.get('id')}/replies",
-        "--jq",
-        ".[-1].id",
-    ])
+            ".[-1].id",
+        ]
+    )
     return res.returncode == 0 and bool(res.stdout.strip())
 
 
@@ -1319,7 +1507,10 @@ def post_handover(cand: Candidate, handover: Handover) -> tuple[bool, str]:
     for reply in handover.replies:
         res = run(reply_args(cand, reply))
         if res.returncode != 0 and not reply_landed(cand, reply):
-            return False, f"reply {reply.get('id')} did not land: {res.stderr.strip()[:120]}"
+            return (
+                False,
+                f"reply {reply.get('id')} did not land: {res.stderr.strip()[:120]}",
+            )
         landed.append(reply.get("id"))
     res = run(review_payload(cand, handover.event, body, handover.inline))
     if res.returncode != 0:
@@ -1330,14 +1521,24 @@ def post_handover(cand: Candidate, handover: Handover) -> tuple[bool, str]:
 
 def workspace_state(checkout: Path) -> set[str]:
     """Return the checkout's dirty paths and registered worktrees, to compare around a session."""
-    status = run(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"])
+    status = run(
+        ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"]
+    )
     trees = run(["git", "-C", str(checkout), "worktree", "list", "--porcelain"])
     if status.returncode != 0 or trees.returncode != 0:
         detail = (status.stderr or trees.stderr).strip()
         msg = f"cannot read the workspace state of {checkout}: {detail}"
         raise RuntimeError(msg)
-    dirty = {f"dirty {line[3:].strip()}" for line in status.stdout.splitlines() if line.strip()}
-    trees_left = {f"worktree {line[9:].strip()}" for line in trees.stdout.splitlines() if line.startswith("worktree ")}
+    dirty = {
+        f"dirty {line[3:].strip()}"
+        for line in status.stdout.splitlines()
+        if line.strip()
+    }
+    trees_left = {
+        f"worktree {line[9:].strip()}"
+        for line in trees.stdout.splitlines()
+        if line.startswith("worktree ")
+    }
     return dirty | trees_left
 
 
@@ -1350,7 +1551,11 @@ def workspace_changed(before: set[str], after: set[str], worktree: Path) -> list
     read-only and gives the session only its own worktree's admin directory.
     """
     own = f"worktree {worktree}"
-    foreign = {entry for entry in after - before if entry.startswith("worktree ") and entry != own}
+    foreign = {
+        entry
+        for entry in after - before
+        if entry.startswith("worktree ") and entry != own
+    }
     return sorted(after - before - foreign)
 
 
@@ -1418,7 +1623,13 @@ def run_review(
     ok = review_succeeded(returncode, output) and not changed
     skipped = (review_skipped(output) or review_deferred(output)) and not changed
     withheld = review_withheld(output) and not changed and not skipped
-    return ReviewOutcome(ok=ok and not withheld, skipped=skipped, log=log, reason=reason, withheld=withheld)
+    return ReviewOutcome(
+        ok=ok and not withheld,
+        skipped=skipped,
+        log=log,
+        reason=reason,
+        withheld=withheld,
+    )
 
 
 def pause(seconds: float) -> None:
@@ -1426,14 +1637,20 @@ def pause(seconds: float) -> None:
     time.sleep(seconds)
 
 
-def may_approve_run(facts: PrFacts, *, verdict: str, repos: frozenset[str] = APPROVAL_REPOS) -> bool:
+def may_approve_run(
+    facts: PrFacts, *, verdict: str, repos: frozenset[str] = APPROVAL_REPOS
+) -> bool:
     """Tell whether the bot may release the held CI run of this PR.
 
     Only an outside first-time or returning contributor in an allowlisted repository qualifies, and only
     after a review that found nothing to change (``APPROVE``). The static review is the gate, so a finding
     that makes the verdict ``REQUEST_CHANGES`` or a ``COMMENT`` never releases a run.
     """
-    return verdict == "APPROVE" and facts.repo in repos and facts.author_association in APPROVAL_ASSOCIATIONS
+    return (
+        verdict == "APPROVE"
+        and facts.repo in repos
+        and facts.author_association in APPROVAL_ASSOCIATIONS
+    )
 
 
 def held_run_ids(repo: str, head: str) -> list[int]:
@@ -1441,7 +1658,8 @@ def held_run_ids(repo: str, head: str) -> list[int]:
     return [
         int(run["id"])
         for run in head_runs(repo, head)
-        if run.get("conclusion") == "action_required" or run.get("status") == "action_required"
+        if run.get("conclusion") == "action_required"
+        or run.get("status") == "action_required"
     ]
 
 
@@ -1451,15 +1669,28 @@ def approve_held_runs(facts: PrFacts, *, verdict: str, dry_run: bool) -> list[in
         return []
     approved: list[int] = []
     for run_id in held_run_ids(facts.repo, facts.head):
-        res = run([gh_as_bot(), "api", f"repos/{facts.repo}/actions/runs/{run_id}/approve", "-X", "POST"])
+        res = run(
+            [
+                gh_as_bot(),
+                "api",
+                f"repos/{facts.repo}/actions/runs/{run_id}/approve",
+                "-X",
+                "POST",
+            ]
+        )
         if res.returncode == 0:
             approved.append(run_id)
         else:
-            print(f"approve  {facts.repo}#{facts.number}  run={run_id} failed: {res.stderr.strip()}", file=sys.stderr)
+            print(
+                f"approve  {facts.repo}#{facts.number}  run={run_id} failed: {res.stderr.strip()}",
+                file=sys.stderr,
+            )
     return approved
 
 
-def approve_after_post(cand: Candidate, facts: PrFacts, log_dir: Path, *, dry_run: bool) -> list[int]:
+def approve_after_post(
+    cand: Candidate, facts: PrFacts, log_dir: Path, *, dry_run: bool
+) -> list[int]:
     """Release the held runs once the review is posted; a handover that cannot be read releases nothing.
 
     The review is already on the head at this point, so a failure here must not mark the post as failed.
@@ -1471,7 +1702,9 @@ def approve_after_post(cand: Candidate, facts: PrFacts, log_dir: Path, *, dry_ru
     return approve_held_runs(facts, verdict=verdict, dry_run=dry_run)
 
 
-def confirm_posted(cand: Candidate, login: str, outcome: ReviewOutcome, *, dry_run: bool) -> tuple[bool, str]:
+def confirm_posted(
+    cand: Candidate, login: str, outcome: ReviewOutcome, *, dry_run: bool
+) -> tuple[bool, str]:
     """Return whether the review is visible on the head, and why not when it is not.
 
     The API is the source of truth, so a review that is still propagating is re-read a bounded
@@ -1508,22 +1741,44 @@ def infer_owner() -> str:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line."""
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument(
-        "--owner", action="append", default=[], help="GitHub org/user to review, repeatable (default: inferred)"
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("-R", "--repo", action="append", default=[], dest="repos", help="owner/repo, repeatable")
     parser.add_argument(
-        "--limit", type=int, default=DEFAULT_LIMIT, help=f"max PRs to review (default: {DEFAULT_LIMIT})"
+        "--owner",
+        action="append",
+        default=[],
+        help="GitHub org/user to review, repeatable (default: inferred)",
     )
-    parser.add_argument("--list", action="store_true", help="print the selected PRs and exit without reviewing")
+    parser.add_argument(
+        "-R",
+        "--repo",
+        action="append",
+        default=[],
+        dest="repos",
+        help="owner/repo, repeatable",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_LIMIT,
+        help=f"max PRs to review (default: {DEFAULT_LIMIT})",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="print the selected PRs and exit without reviewing",
+    )
     parser.add_argument(
         "--latency-report",
         action="store_true",
         help="print the latency ledger and exit non-zero when a class misses its target",
     )
     parser.add_argument(
-        "--since-days", type=int, default=WAIT_RETENTION_DAYS, help="ledger window to report on (default: 7)"
+        "--since-days",
+        type=int,
+        default=WAIT_RETENTION_DAYS,
+        help="ledger window to report on (default: 7)",
     )
     parser.add_argument(
         "--timeout",
@@ -1531,14 +1786,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_TIMEOUT,
         help=f"seconds per PR before killing the nested runner (default: {DEFAULT_TIMEOUT:.0f})",
     )
-    parser.add_argument("--watch", action="store_true", help="run cycles continuously instead of exiting")
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="run cycles continuously instead of exiting",
+    )
     parser.add_argument(
         "--interval",
         type=float,
         default=DEFAULT_INTERVAL,
         help=f"seconds between watch cycles (default: {DEFAULT_INTERVAL:.0f})",
     )
-    parser.add_argument("--dry-run", action="store_true", help="print each draft instead of posting (default: post)")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print each draft instead of posting (default: post)",
+    )
     parser.add_argument(
         "--defer-retry",
         type=float,
@@ -1556,9 +1819,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="only consider PRs the bot still blocks with a changes-requested review",
     )
-    parser.add_argument("--include-bots", action="store_true", help="include PRs authored by dependency bots")
-    parser.add_argument("--no-clone", action="store_true", help="skip repos with no local checkout instead of cloning")
-    parser.add_argument("--root", action="append", default=[], dest="roots", help="checkout root, repeatable")
+    parser.add_argument(
+        "--include-bots",
+        action="store_true",
+        help="include PRs authored by dependency bots",
+    )
+    parser.add_argument(
+        "--no-clone",
+        action="store_true",
+        help="skip repos with no local checkout instead of cloning",
+    )
+    parser.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        dest="roots",
+        help="checkout root, repeatable",
+    )
     parser.add_argument(
         "--no-post",
         action="store_true",
@@ -1571,7 +1848,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="review exactly this PR (`owner/repo#n` or `n` with one -R), repeatable and without the census",
     )
     parser.add_argument(
-        "--cache", default="", help=f"cache directory holding the skip and latency ledgers (default: {DEFAULT_CACHE})"
+        "--cache",
+        default="",
+        help=f"cache directory holding the skip and latency ledgers (default: {DEFAULT_CACHE})",
     )
     parser.add_argument(
         "--shard",
@@ -1579,15 +1858,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="review only PRs where number %% N == I %% N of this i/n shard, for overlap-free parallel batches",
     )
-    parser.add_argument("--log-dir", default="", help="directory for per-PR logs (default: ~/.cache/review-bot/logs)")
+    parser.add_argument(
+        "--log-dir",
+        default="",
+        help="directory for per-PR logs (default: ~/.cache/review-bot/logs)",
+    )
     parser.add_argument(
         "--runner",
         choices=("pi", "opencode", "bwrap"),
         default="pi",
         help="nested review runner (default: pi; bwrap runs pi inside the sandbox)",
     )
-    parser.add_argument("--model", default="", help="model passed to the nested runner (opencode: -m, pi: --model)")
-    parser.add_argument("--auto", action="store_true", help="pass --auto to opencode to auto-approve permissions")
+    parser.add_argument(
+        "--model",
+        default="",
+        help="model passed to the nested runner (opencode: -m, pi: --model)",
+    )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="pass --auto to opencode to auto-approve permissions",
+    )
     parser.add_argument(
         "--runner-arg",
         "--pi-arg",
@@ -1623,7 +1914,9 @@ def already_reviewed(cand: Candidate, login: str) -> str:
     return state.head if state.reviewed_on_head else ""
 
 
-def post_and_confirm(cand: Candidate, log_dir: Path, login: str, outcome: ReviewOutcome) -> tuple[bool, str]:
+def post_and_confirm(
+    cand: Candidate, log_dir: Path, login: str, outcome: ReviewOutcome
+) -> tuple[bool, str]:
     """Post one validated handover and confirm the review is visible on the head."""
     try:
         handover = read_handover(cand, handover_dir(log_dir, cand))
@@ -1702,9 +1995,14 @@ def review_candidate(
 ) -> bool:
     """Review one candidate and return whether its head now needs no further review."""
     label = f"{owed[0]} {format_wait(wait_seconds(owed[1]))}"
-    print(f"reviewing {cand.repo}#{cand.number} ({label}): {cand.title[:60]}", file=sys.stderr)
+    print(
+        f"reviewing {cand.repo}#{cand.number} ({label}): {cand.title[:60]}",
+        file=sys.stderr,
+    )
     try:
-        checkout = ensure_checkout(cand.repo, checkouts, DEFAULT_CACHE, allow_clone=not args.no_clone)
+        checkout = ensure_checkout(
+            cand.repo, checkouts, DEFAULT_CACHE, allow_clone=not args.no_clone
+        )
         outcome = run_review(
             cand,
             checkout,
@@ -1733,7 +2031,10 @@ def review_candidate(
     if ok and not outcome.skipped and facts is not None and post_from_host(args):
         released = approve_after_post(cand, facts, log_dir, dry_run=args.dry_run)
         if released:
-            print(f"approved  {cand.repo}#{cand.number}  runs={','.join(map(str, released))}", file=sys.stderr)
+            print(
+                f"approved  {cand.repo}#{cand.number}  runs={','.join(map(str, released))}",
+                file=sys.stderr,
+            )
     status = (
         "withheld"
         if outcome.withheld
@@ -1746,7 +2047,10 @@ def review_candidate(
     if not args.dry_run:
         record_wait(cache / WAITS_FILE, cand, owed, cycle=log_dir.name, outcome=status)
     detail = f"  {reason}" if reason else ""
-    print(f"{status}  {cand.repo}#{cand.number}  {label}  log={outcome.log}{detail}", file=sys.stderr)
+    print(
+        f"{status}  {cand.repo}#{cand.number}  {label}  log={outcome.log}{detail}",
+        file=sys.stderr,
+    )
     return ok
 
 
@@ -1774,14 +2078,20 @@ def review_selected(
         author = authors.get(key, "unknown")
         per_author[author] = per_author.get(author, 0) + n
     for author, n in sorted(per_author.items()):
-        print(f"quota  author {author}  {n} review(s) in {QUOTA_WINDOW_HOURS}h", file=sys.stderr)
+        print(
+            f"quota  author {author}  {n} review(s) in {QUOTA_WINDOW_HOURS}h",
+            file=sys.stderr,
+        )
     failures = 0
     for cand in selected:
         # Shards share the ledger and review in parallel, so the count is re-read before each head: a
         # single read at cycle start let three shards overshoot the cap by a full cycle each.
         counts, posted, attempts = review_counts(cache / WAITS_FILE)
         if posted >= QUOTA_GLOBAL:
-            print(f"stop  global quota {QUOTA_GLOBAL} reviews in {QUOTA_WINDOW_HOURS}h reached", file=sys.stderr)
+            print(
+                f"stop  global quota {QUOTA_GLOBAL} reviews in {QUOTA_WINDOW_HOURS}h reached",
+                file=sys.stderr,
+            )
             break
         if attempts >= QUOTA_ATTEMPTS_GLOBAL:
             print(
@@ -1816,29 +2126,44 @@ def sample_cycle(args: argparse.Namespace, *, login: str, cache: Path) -> int | 
     if not args.pr:
         return None
     try:
-        found = [facts_for_pr(*parse_pr_spec(spec, args.repos), login) for spec in args.pr]
+        found = [
+            facts_for_pr(*parse_pr_spec(spec, args.repos), login) for spec in args.pr
+        ]
     except (RuntimeError, ValueError) as err:
         print(f"cannot read the sample: {err}", file=sys.stderr)
         return 1
     return review_sample(found, args=args, login=login, cache=cache)
 
 
-def review_sample(found: list[PrFacts], *, args: argparse.Namespace, login: str, cache: Path) -> int:
+def review_sample(
+    found: list[PrFacts], *, args: argparse.Namespace, login: str, cache: Path
+) -> int:
     """Review exactly the given PRs, in the order given, and return a shell exit code."""
     owed = {(facts.repo, facts.number): ("C1", facts.updated_at) for facts in found}
     selected = [facts.candidate for facts in found]
     mode = "dry-run" if args.dry_run else "post"
-    print(f"{len(selected)} sample PR(s), mode={mode}, reviewer={login}", file=sys.stderr)
-    failures = review_selected(selected, owed, found, args=args, login=login, skips={}, cache=cache)
+    print(
+        f"{len(selected)} sample PR(s), mode={mode}, reviewer={login}", file=sys.stderr
+    )
+    failures = review_selected(
+        selected, owed, found, args=args, login=login, skips={}, cache=cache
+    )
     print(f"done: {len(selected) - failures} ok, {failures} failed", file=sys.stderr)
     return 1 if failures else 0
 
 
 def run_cycle(args: argparse.Namespace) -> int:
     """Run one census, classify, select and review cycle and return a shell exit code."""
-    owners = [owner for owner in (args.owner or ([infer_owner()] if not args.repos else [])) if owner]
+    owners = [
+        owner
+        for owner in (args.owner or ([infer_owner()] if not args.repos else []))
+        if owner
+    ]
     if not owners and not args.repos and not args.pr:
-        print("error: give --owner or -R owner/repo (or run inside a checkout)", file=sys.stderr)
+        print(
+            "error: give --owner or -R owner/repo (or run inside a checkout)",
+            file=sys.stderr,
+        )
         return 2
     login = bot_login()
     cache = cache_dir(args)
@@ -1864,7 +2189,10 @@ def run_cycle(args: argparse.Namespace) -> int:
         recheck=args.recheck,
         shard=args.shard,
     )
-    print(f"census: {len(found)} open PRs, {len(owed)} owed, {len(candidates)} eligible", file=sys.stderr)
+    print(
+        f"census: {len(found)} open PRs, {len(owed)} owed, {len(candidates)} eligible",
+        file=sys.stderr,
+    )
     selected = select_owed(candidates, owed, args.limit)
     if not selected:
         scope = [*(f"{owner}/*" for owner in owners), *args.repos]
@@ -1873,12 +2201,21 @@ def run_cycle(args: argparse.Namespace) -> int:
     if args.list:
         for cand in selected:
             cls, since = owed[cand.repo, cand.number]
-            print(f"{cand.repo}#{cand.number}\t{cls}\t{since[:10]}\t{cand.author}\t{cand.title}")
+            print(
+                f"{cand.repo}#{cand.number}\t{cls}\t{since[:10]}\t{cand.author}\t{cand.title}"
+            )
         return 0
     mode = "dry-run" if args.dry_run else "post"
     print(f"{len(selected)} PR(s), mode={mode}, reviewer={login}", file=sys.stderr)
     failures = review_selected(
-        selected, owed, found, args=args, login=login, skips=skips, cache=cache, deferrals=deferrals
+        selected,
+        owed,
+        found,
+        args=args,
+        login=login,
+        skips=skips,
+        cache=cache,
+        deferrals=deferrals,
     )
     print(f"done: {len(selected) - failures} ok, {failures} failed", file=sys.stderr)
     report_waits(cache)
@@ -1899,7 +2236,10 @@ def main(argv: list[str] | None = None) -> int:
     """Run one batch, or watch cycles with a fresh log directory each time."""
     args = parse_args(argv)
     if args.latency_report and (args.watch or args.list):
-        print("error: --latency-report cannot be combined with --watch or --list", file=sys.stderr)
+        print(
+            "error: --latency-report cannot be combined with --watch or --list",
+            file=sys.stderr,
+        )
         return 2
     if args.latency_report:
         return latency_gate(args)

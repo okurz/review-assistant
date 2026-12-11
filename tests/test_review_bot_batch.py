@@ -49,7 +49,15 @@ def test_gh_as_bot_falls_back_to_the_shim_beside_the_batch(sut, monkeypatch):
     assert sut.gh_as_bot() == str(Path(sut.__file__).resolve().parent / "gh-as-bot")
 
 
-def make_candidate(sut, *, number=1, repo="os-autoinst/openQA", author="okurz", draft=False, created="2026-01-01"):
+def make_candidate(
+    sut,
+    *,
+    number=1,
+    repo="os-autoinst/openQA",
+    author="okurz",
+    draft=False,
+    created="2026-01-01",
+):
     return sut.Candidate(
         repo=repo,
         number=number,
@@ -87,7 +95,9 @@ def test_census_scopes_cover_owners_and_repos(sut):
     ]
 
 
-def request_nodes(*, logins: tuple[str, ...] = (), teams: tuple[str, ...] = ()) -> dict[str, Any]:
+def request_nodes(
+    *, logins: tuple[str, ...] = (), teams: tuple[str, ...] = ()
+) -> dict[str, Any]:
     """Build the reviewRequests connection of a census node: logins, and team requests without a field."""
     return {
         "nodes": [
@@ -123,23 +133,40 @@ def census_node(
     return node
 
 
-def bot_review(state: str, commit: str, submitted: str, login: str = "os-autoinst-review") -> dict[str, Any]:
-    return {"author": {"login": login}, "state": state, "submittedAt": submitted, "commit": {"oid": commit}}
+def bot_review(
+    state: str, commit: str, submitted: str, login: str = "os-autoinst-review"
+) -> dict[str, Any]:
+    return {
+        "author": {"login": login},
+        "state": state,
+        "submittedAt": submitted,
+        "commit": {"oid": commit},
+    }
 
 
 def test_facts_from_node_reads_head_reviews_and_author(sut):
     node = census_node(
-        reviews=json.dumps([
-            bot_review("CHANGES_REQUESTED", "old", "2026-11-24T05:34:43Z"),
-            bot_review("APPROVED", "h1", "2026-11-25T16:24:23Z", login="Martchus"),
-            bot_review("APPROVED", "h1", "2026-11-25T16:24:23Z", login="dependabot[bot]"),
-            bot_review("COMMENTED", "h1", "2026-11-25T07:53:21Z", login="okurz"),
-        ])
+        reviews=json.dumps(
+            [
+                bot_review("CHANGES_REQUESTED", "old", "2026-11-24T05:34:43Z"),
+                bot_review("APPROVED", "h1", "2026-11-25T16:24:23Z", login="Martchus"),
+                bot_review(
+                    "APPROVED", "h1", "2026-11-25T16:24:23Z", login="dependabot[bot]"
+                ),
+                bot_review("COMMENTED", "h1", "2026-11-25T07:53:21Z", login="okurz"),
+            ]
+        )
     )
     facts = sut.facts_from_node(node, "os-autoinst-review")
-    assert (facts.repo, facts.number, facts.author) == ("os-autoinst/openQA", 7779, "okurz")
+    assert (facts.repo, facts.number, facts.author) == (
+        "os-autoinst/openQA",
+        7779,
+        "okurz",
+    )
     assert (facts.head, facts.head_at) == ("h1", "2026-11-25T22:41:16Z")
-    assert facts.bot_reviews == (sut.BotReview("CHANGES_REQUESTED", "old", "2026-11-24T05:34:43Z"),)
+    assert facts.bot_reviews == (
+        sut.BotReview("CHANGES_REQUESTED", "old", "2026-11-24T05:34:43Z"),
+    )
     assert facts.human_reviewers == 1
     assert facts.candidate.slug == "os-autoinst-openQA-7779"
     assert facts.state.has_bot_block is True
@@ -149,10 +176,15 @@ def test_facts_from_node_reads_head_reviews_and_author(sut):
 def test_facts_from_node_keeps_the_bots_own_comments_out_of_the_human_activity(sut):
     node = census_node(
         reviews=json.dumps([bot_review("COMMENTED", "h1", "2026-12-03T10:13:29Z")]),
-        comments=json.dumps([
-            {"author": {"login": "os-autoinst-review"}, "createdAt": "2026-12-03T11:12:56Z"},
-            {"author": {"login": "perlpunk"}, "createdAt": "2026-11-30T08:00:00Z"},
-        ]),
+        comments=json.dumps(
+            [
+                {
+                    "author": {"login": "os-autoinst-review"},
+                    "createdAt": "2026-12-03T11:12:56Z",
+                },
+                {"author": {"login": "perlpunk"}, "createdAt": "2026-11-30T08:00:00Z"},
+            ]
+        ),
     )
     facts = sut.facts_from_node(node, "os-autoinst-review")
     assert facts.human_activity_at == "2026-11-30T08:00:00Z"
@@ -160,17 +192,26 @@ def test_facts_from_node_keeps_the_bots_own_comments_out_of_the_human_activity(s
 
 def test_facts_from_node_reads_the_human_activity_from_reviews_too(sut):
     node = census_node(
-        reviews=json.dumps([
-            bot_review("COMMENTED", "h1", "2026-12-03T10:13:29Z"),
-            bot_review("CHANGES_REQUESTED", "h1", "2026-12-04T09:00:00Z", login="asmorodskyi"),
-        ])
+        reviews=json.dumps(
+            [
+                bot_review("COMMENTED", "h1", "2026-12-03T10:13:29Z"),
+                bot_review(
+                    "CHANGES_REQUESTED",
+                    "h1",
+                    "2026-12-04T09:00:00Z",
+                    login="asmorodskyi",
+                ),
+            ]
+        )
     )
     facts = sut.facts_from_node(node, "os-autoinst-review")
     assert facts.human_activity_at == "2026-12-04T09:00:00Z"
 
 
 def test_facts_from_node_reads_the_requested_reviewer_logins(sut):
-    node = census_node(requests=request_nodes(logins=("os-autoinst-review",), teams=("reviewers",)))
+    node = census_node(
+        requests=request_nodes(logins=("os-autoinst-review",), teams=("reviewers",))
+    )
 
     facts = sut.facts_from_node(node, "os-autoinst-review")
 
@@ -178,7 +219,10 @@ def test_facts_from_node_reads_the_requested_reviewer_logins(sut):
 
 
 def test_facts_from_node_without_review_requests_reads_no_request(sut):
-    assert sut.facts_from_node(census_node(), "os-autoinst-review").requested_reviewers == ()
+    assert (
+        sut.facts_from_node(census_node(), "os-autoinst-review").requested_reviewers
+        == ()
+    )
 
 
 def test_facts_from_node_ignores_a_review_request_without_a_reviewer(sut):
@@ -187,12 +231,19 @@ def test_facts_from_node_ignores_a_review_request_without_a_reviewer(sut):
 
 
 def test_census_pages_until_the_scope_is_exhausted(sut, mocker):
-    first = {"pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": [census_node()]}
+    first = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [census_node()],
+    }
     second = {"pageInfo": {"hasNextPage": False, "endCursor": "c2"}, "nodes": []}
     run = mocker.patch.object(sut, "run")
     run.side_effect = [
-        MagicMock(returncode=0, stderr="", stdout=json.dumps({"data": {"search": first}})),
-        MagicMock(returncode=0, stderr="", stdout=json.dumps({"data": {"search": second}})),
+        MagicMock(
+            returncode=0, stderr="", stdout=json.dumps({"data": {"search": first}})
+        ),
+        MagicMock(
+            returncode=0, stderr="", stdout=json.dumps({"data": {"search": second}})
+        ),
     ]
     got = sut.fetch_census(["os-autoinst"], [], "os-autoinst-review")
     assert [facts.number for facts in got] == [7779]
@@ -202,8 +253,12 @@ def test_census_pages_until_the_scope_is_exhausted(sut, mocker):
 
 
 def test_census_reports_a_gh_failure(sut, mocker):
-    mocker.patch.object(sut, "run", return_value=MagicMock(returncode=1, stderr="boom", stdout=""))
-    with pytest.raises(RuntimeError, match=r"census failed for user:os-autoinst .*: boom"):
+    mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=1, stderr="boom", stdout="")
+    )
+    with pytest.raises(
+        RuntimeError, match=r"census failed for user:os-autoinst .*: boom"
+    ):
         sut.fetch_census(["os-autoinst"], [], "os-autoinst-review")
 
 
@@ -233,7 +288,10 @@ def make_facts(
         head_at=head_at,
         is_draft=draft,
         requested_reviewers=requested,
-        bot_reviews=tuple(sut.BotReview(state, commit, submitted) for state, commit, submitted in reviews),
+        bot_reviews=tuple(
+            sut.BotReview(state, commit, submitted)
+            for state, commit, submitted in reviews
+        ),
         human_activity_at=human,
         human_reviewers=0,
     )
@@ -243,7 +301,9 @@ CUTOFF = "2026-11-01T00:00:00Z"
 
 
 def test_obligation_c1_when_the_head_moved_past_the_verdict(sut):
-    facts = make_facts(sut, reviews=[("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")])
+    facts = make_facts(
+        sut, reviews=[("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")]
+    )
     assert sut.obligation(facts, cutoff=CUTOFF) == ("C1", "2026-11-15T00:00:00Z")
 
 
@@ -268,7 +328,10 @@ def test_obligation_is_none_when_only_the_bot_moved_the_pr_after_its_verdict(sut
         sut,
         head="h1",
         updated="2026-12-03T11:12:56Z",
-        reviews=[("CHANGES_REQUESTED", "h1", "2026-11-24T05:29:27Z"), ("COMMENTED", "h1", "2026-12-03T10:13:29Z")],
+        reviews=[
+            ("CHANGES_REQUESTED", "h1", "2026-11-24T05:29:27Z"),
+            ("COMMENTED", "h1", "2026-12-03T10:13:29Z"),
+        ],
     )
     assert sut.obligation(facts, cutoff=CUTOFF) is None
 
@@ -295,28 +358,41 @@ def test_obligation_prefers_c1_over_a_human_comment_on_an_older_head(sut):
 
 def test_obligation_is_none_when_the_verdict_covers_the_head(sut):
     facts = make_facts(
-        sut, head="h1", updated="2026-11-15T00:00:00Z", reviews=[("APPROVED", "h1", "2026-11-15T00:00:00Z")]
+        sut,
+        head="h1",
+        updated="2026-11-15T00:00:00Z",
+        reviews=[("APPROVED", "h1", "2026-11-15T00:00:00Z")],
     )
     assert sut.obligation(facts, cutoff=CUTOFF) is None
 
 
-@pytest.mark.parametrize(("created", "expected"), [("2026-11-15T00:00:00Z", "C3"), ("2026-08-19T00:00:00Z", "C4")])
+@pytest.mark.parametrize(
+    ("created", "expected"),
+    [("2026-11-15T00:00:00Z", "C3"), ("2026-08-19T00:00:00Z", "C4")],
+)
 def test_obligation_orders_an_unreviewed_pr_by_age(sut, created, expected):
     facts = make_facts(sut, created=created)
     assert sut.obligation(facts, cutoff=CUTOFF) == (expected, created)
 
 
 def test_parse_stamp_reads_both_stamp_forms(sut):
-    assert sut.parse_stamp("2026-11-25T22:41:16Z") == sut.parse_stamp("2026-11-25T23:41:16+01:00")
+    assert sut.parse_stamp("2026-11-25T22:41:16Z") == sut.parse_stamp(
+        "2026-11-25T23:41:16+01:00"
+    )
 
 
-@pytest.mark.parametrize(("seconds", "expected"), [(30, "30s"), (120, "2m"), (7200, "2h"), (864000, "10d")])
+@pytest.mark.parametrize(
+    ("seconds", "expected"), [(30, "30s"), (120, "2m"), (7200, "2h"), (864000, "10d")]
+)
 def test_format_wait_picks_the_largest_whole_unit(sut, seconds, expected):
     assert sut.format_wait(seconds) == expected
 
 
 def test_wait_seconds_measures_the_owed_time(sut):
-    assert sut.wait_seconds("2026-11-20T00:00:00Z", now="2026-11-25T00:00:00Z") == 5 * 86400
+    assert (
+        sut.wait_seconds("2026-11-20T00:00:00Z", now="2026-11-25T00:00:00Z")
+        == 5 * 86400
+    )
 
 
 def test_record_wait_appends_the_class_the_cycle_and_the_wait(sut, tmp_path):
@@ -342,11 +418,18 @@ def test_record_wait_appends_the_class_the_cycle_and_the_wait(sut, tmp_path):
     ]
 
 
-def test_record_wait_keeps_the_header_and_the_newest_rows_when_trimming(sut, tmp_path, mocker):
+def test_record_wait_keeps_the_header_and_the_newest_rows_when_trimming(
+    sut, tmp_path, mocker
+):
     mocker.patch.object(sut, "MAX_WAIT_ROWS", 4)
     path = tmp_path / "waits.csv"
     for number in range(1, 6):
-        sut.record_wait(path, make_candidate(sut, number=number), ("C1", "2026-11-20T00:00:00Z"), cycle="c")
+        sut.record_wait(
+            path,
+            make_candidate(sut, number=number),
+            ("C1", "2026-11-20T00:00:00Z"),
+            cycle="c",
+        )
     lines = path.read_text().splitlines()
     assert lines[0].startswith("# v3")
     assert [line.split(",")[2] for line in lines[1:]] == ["4", "5"]
@@ -383,7 +466,10 @@ def test_load_waits_treats_a_missing_ledger_as_empty(sut, tmp_path):
 
 
 def test_latency_reports_count_worst_and_percentile(sut):
-    waits = [sut.Wait("2026-11-25T00:00:00Z", "c", "C1", seconds) for seconds in (60.0, 120.0, 7200.0, 3.0)]
+    waits = [
+        sut.Wait("2026-11-25T00:00:00Z", "c", "C1", seconds)
+        for seconds in (60.0, 120.0, 7200.0, 3.0)
+    ]
     summary = sut.latency(waits, "C1")
     assert summary == sut.Latency(count=4, max_seconds=7200.0, p95_seconds=7200.0)
     assert sut.latency(waits, "C2") is None
@@ -405,7 +491,10 @@ def test_latency_report_names_every_class(sut):
         sut.Wait("2026-11-25T00:00:00Z", "cycle-1", "C1", 3600.0),
         sut.Wait("2026-11-25T00:00:00Z", "cycle-1", "C4", 60.0),
     ]
-    assert sut.latency_report(waits) == "C1 max 1h p95 1h n=1 · C2 none · C3 none · C4 1.0/cycle n=1"
+    assert (
+        sut.latency_report(waits)
+        == "C1 max 1h p95 1h n=1 · C2 none · C3 none · C4 1.0/cycle n=1"
+    )
 
 
 def make_state(sut, *, head="h", **fields: Any):
@@ -446,7 +535,9 @@ def test_pr_state_marks_head_review(sut, mocker):
 
 def test_pr_state_detects_stale_block(sut, mocker):
     view = MagicMock(returncode=0, stdout="abc123", stderr="")
-    reviews = MagicMock(returncode=0, stdout="os-autoinst-review\tCHANGES_REQUESTED\told\n", stderr="")
+    reviews = MagicMock(
+        returncode=0, stdout="os-autoinst-review\tCHANGES_REQUESTED\told\n", stderr=""
+    )
     mocker.patch.object(sut, "run", side_effect=[view, reviews])
     state = sut.pr_state(make_candidate(sut), "os-autoinst-review")
     assert state.reviewed_on_head is False
@@ -456,7 +547,11 @@ def test_pr_state_detects_stale_block(sut, mocker):
 
 def test_pr_state_detects_block_on_head(sut, mocker):
     view = MagicMock(returncode=0, stdout="abc123", stderr="")
-    reviews = MagicMock(returncode=0, stdout="os-autoinst-review\tCHANGES_REQUESTED\tabc123\n", stderr="")
+    reviews = MagicMock(
+        returncode=0,
+        stdout="os-autoinst-review\tCHANGES_REQUESTED\tabc123\n",
+        stderr="",
+    )
     mocker.patch.object(sut, "run", side_effect=[view, reviews])
     state = sut.pr_state(make_candidate(sut), "os-autoinst-review")
     assert state.reviewed_on_head is True
@@ -494,12 +589,16 @@ def test_pr_state_raises_when_reviews_cannot_be_read(sut, mocker):
     view = MagicMock(returncode=0, stdout="abc123", stderr="")
     reviews = MagicMock(returncode=1, stdout="", stderr="rate limited")
     mocker.patch.object(sut, "run", side_effect=[view, reviews])
-    with pytest.raises(RuntimeError, match="cannot read reviews of os-autoinst/openQA#1: rate limited"):
+    with pytest.raises(
+        RuntimeError, match="cannot read reviews of os-autoinst/openQA#1: rate limited"
+    ):
         sut.pr_state(make_candidate(sut), "os-autoinst-review")
 
 
 def owed_from(sut, facts, *, skips=None, cutoff=CUTOFF, **kwargs: Any):
-    candidates, owed = sut.owed_work(facts, "os-autoinst-review", skips=skips or {}, cutoff=cutoff, **kwargs)
+    candidates, owed = sut.owed_work(
+        facts, "os-autoinst-review", skips=skips or {}, cutoff=cutoff, **kwargs
+    )
     return [cand.number for cand in candidates], owed
 
 
@@ -530,13 +629,25 @@ def test_owed_work_drops_a_draft_requested_from_a_team_only(sut):
 
 
 def test_owed_work_drops_a_bot_authored_draft_even_when_requested(sut):
-    facts = [make_facts(sut, number=1, author="dependabot[bot]", draft=True, requested=("os-autoinst-review",))]
+    facts = [
+        make_facts(
+            sut,
+            number=1,
+            author="dependabot[bot]",
+            draft=True,
+            requested=("os-autoinst-review",),
+        )
+    ]
     assert owed_from(sut, facts)[0] == []
 
 
 def test_owed_work_only_blocked_keeps_the_bot_block(sut):
     block = [("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")]
-    facts = [make_facts(sut, number=1), make_facts(sut, number=2, reviews=block), make_facts(sut, number=3)]
+    facts = [
+        make_facts(sut, number=1),
+        make_facts(sut, number=2, reviews=block),
+        make_facts(sut, number=3),
+    ]
     assert owed_from(sut, facts, only_blocked=True)[0] == [2]
 
 
@@ -545,7 +656,9 @@ def test_owed_work_drops_a_head_the_bot_deliberately_skipped(sut):
     facts = [make_facts(sut, number=1, head="h1", human=recent)]
     parked = {"os-autoinst/openQA#1": f"h1@{recent}"}
     assert owed_from(sut, facts, skips=parked)[0] == []
-    assert owed_from(sut, facts, skips={"os-autoinst/openQA#1": f"old@{recent}"})[0] == [1]
+    assert owed_from(sut, facts, skips={"os-autoinst/openQA#1": f"old@{recent}"})[
+        0
+    ] == [1]
     assert owed_from(sut, facts, skips=parked, recheck=True)[0] == [1]
 
 
@@ -561,20 +674,32 @@ def test_an_unstamped_skip_parks_nothing(sut):
 
 
 def test_a_skip_older_than_skip_max_age_days_expires(sut):
-    old_stamp = (datetime.now(UTC) - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+    old_stamp = (
+        (datetime.now(UTC) - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+    )
     facts = [make_facts(sut, number=1, head="h1")]
-    assert owed_from(sut, facts, skips={"os-autoinst/openQA#1": f"h1@{old_stamp}"})[0] == [1]
+    assert owed_from(sut, facts, skips={"os-autoinst/openQA#1": f"h1@{old_stamp}"})[
+        0
+    ] == [1]
 
 
 def test_a_skip_younger_than_skip_max_age_days_still_holds(sut):
-    recent_stamp = (datetime.now(UTC) - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    recent_stamp = (
+        (datetime.now(UTC) - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    )
     facts = [make_facts(sut, number=1, head="h1", human=recent_stamp)]
-    assert owed_from(sut, facts, skips={"os-autoinst/openQA#1": f"h1@{recent_stamp}"})[0] == []
+    assert (
+        owed_from(sut, facts, skips={"os-autoinst/openQA#1": f"h1@{recent_stamp}"})[0]
+        == []
+    )
 
 
 def test_owed_work_reports_the_class_and_the_owed_since(sut):
     moved = [("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")]
-    facts = [make_facts(sut, number=1, reviews=moved), make_facts(sut, number=4, created="2026-08-19T00:00:00Z")]
+    facts = [
+        make_facts(sut, number=1, reviews=moved),
+        make_facts(sut, number=4, created="2026-08-19T00:00:00Z"),
+    ]
     _, owed = owed_from(sut, facts)
     assert owed == {
         ("os-autoinst/openQA", 1): ("C1", "2026-11-15T00:00:00Z"),
@@ -586,10 +711,14 @@ def test_owed_work_recheck_adds_the_c5_class(sut):
     covered = [("APPROVED", "h1", "2026-11-15T00:00:00Z")]
     facts = [make_facts(sut, number=1, reviews=covered)]
     assert owed_from(sut, facts)[0] == []
-    assert owed_from(sut, facts, recheck=True)[1] == {("os-autoinst/openQA", 1): ("C5", "2026-11-15T00:00:00Z")}
+    assert owed_from(sut, facts, recheck=True)[1] == {
+        ("os-autoinst/openQA", 1): ("C5", "2026-11-15T00:00:00Z")
+    }
 
 
-@pytest.mark.parametrize(("shard", "expected"), [((1, 3), [1, 4]), ((2, 3), [2]), ((3, 3), [3])])
+@pytest.mark.parametrize(
+    ("shard", "expected"), [((1, 3), [1, 4]), ((2, 3), [2]), ((3, 3), [3])]
+)
 def test_owed_work_shards_partition_the_universe(sut, shard, expected):
     facts = [make_facts(sut, number=n) for n in range(1, 5)]
     assert owed_from(sut, facts, shard=shard)[0] == expected
@@ -598,12 +727,21 @@ def test_owed_work_shards_partition_the_universe(sut, shard, expected):
 def test_select_owed_reserves_slots_for_the_backlog(sut):
     moved = [("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")]
     facts = [make_facts(sut, number=n, reviews=moved) for n in range(1, 6)]
-    facts.extend((
-        make_facts(sut, number=10, created="2026-11-10T00:00:00Z"),
-        make_facts(sut, number=20, created="2026-08-19T00:00:00Z"),
-    ))
-    candidates, owed = sut.owed_work(facts, "os-autoinst-review", skips={}, cutoff=CUTOFF)
-    assert [cand.number for cand in sut.select_owed(candidates, owed, 4)] == [1, 2, 10, 20]
+    facts.extend(
+        (
+            make_facts(sut, number=10, created="2026-11-10T00:00:00Z"),
+            make_facts(sut, number=20, created="2026-08-19T00:00:00Z"),
+        )
+    )
+    candidates, owed = sut.owed_work(
+        facts, "os-autoinst-review", skips={}, cutoff=CUTOFF
+    )
+    assert [cand.number for cand in sut.select_owed(candidates, owed, 4)] == [
+        1,
+        2,
+        10,
+        20,
+    ]
 
 
 def test_select_owed_orders_by_class_then_owed_age(sut):
@@ -613,13 +751,16 @@ def test_select_owed_orders_by_class_then_owed_age(sut):
         make_facts(sut, number=2, created="2026-08-19T00:00:00Z"),
         make_facts(sut, number=3, created="2026-11-10T00:00:00Z"),
     ]
-    candidates, owed = sut.owed_work(facts, "os-autoinst-review", skips={}, cutoff=CUTOFF)
+    candidates, owed = sut.owed_work(
+        facts, "os-autoinst-review", skips={}, cutoff=CUTOFF
+    )
     assert [cand.number for cand in sut.select_owed(candidates, owed, 3)] == [1, 3, 2]
     assert [cand.number for cand in sut.select_owed(candidates, owed, 1)] == [1]
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"), [("1/3", (1, 3)), ("3/3", (3, 3)), ("0/3", None), ("4/3", None), ("x", None)]
+    ("value", "expected"),
+    [("1/3", (1, 3)), ("3/3", (3, 3)), ("0/3", None), ("4/3", None), ("x", None)],
 )
 def test_parse_shard_accepts_one_based_ranges_only(sut, value, expected):
     if expected is None:
@@ -637,7 +778,9 @@ def test_review_command_pi_is_default_and_forwards_model_and_extra_args(sut, tmp
         "-p",
         "/review-as-bot https://github.com/os-autoinst/openQA/pull/7 --post --no-test-run",
     ]
-    assert sut.review_command(cand, tmp_path, dry_run=True, model="provider/model", extra_args=["--verbose"]) == [
+    assert sut.review_command(
+        cand, tmp_path, dry_run=True, model="provider/model", extra_args=["--verbose"]
+    ) == [
         "pi",
         "--no-mcp",
         "--model",
@@ -671,7 +814,9 @@ def test_review_command_opencode_uses_command_flag_and_bare_prompt(sut, tmp_path
     ]
 
 
-def test_review_command_opencode_without_auto_or_model_keeps_flags_absent(sut, tmp_path):
+def test_review_command_opencode_without_auto_or_model_keeps_flags_absent(
+    sut, tmp_path
+):
     cand = make_candidate(sut, number=7)
     cmd = sut.review_command(cand, tmp_path, runner="opencode", dry_run=False)
     assert cmd == [
@@ -687,12 +832,12 @@ def test_review_command_opencode_without_auto_or_model_keeps_flags_absent(sut, t
 
 def test_review_command_comment_only_appends_comment_flag(sut, tmp_path):
     cand = make_candidate(sut, number=7)
-    assert sut.review_command(cand, tmp_path, dry_run=False, comment_only=True)[-1].endswith(
-        "--post --comment --no-test-run"
-    )
-    assert sut.review_command(cand, tmp_path, runner="opencode", dry_run=True, comment_only=True)[-1].endswith(
-        "--dry-run --comment --no-test-run"
-    )
+    assert sut.review_command(cand, tmp_path, dry_run=False, comment_only=True)[
+        -1
+    ].endswith("--post --comment --no-test-run")
+    assert sut.review_command(
+        cand, tmp_path, runner="opencode", dry_run=True, comment_only=True
+    )[-1].endswith("--dry-run --comment --no-test-run")
 
 
 def test_review_command_bwrap_wraps_the_pi_argv_in_the_sandbox(sut, tmp_path):
@@ -734,8 +879,12 @@ def test_review_command_bwrap_without_a_model_omits_the_route(sut, tmp_path):
     assert "--route" not in cmd
 
 
-@pytest.mark.parametrize(("out_dir", "worktree"), [(None, Path("/tmp/wt")), (Path("/tmp/out"), None)])
-def test_review_command_bwrap_needs_the_out_dir_and_the_worktree(sut, tmp_path, out_dir, worktree):
+@pytest.mark.parametrize(
+    ("out_dir", "worktree"), [(None, Path("/tmp/wt")), (Path("/tmp/out"), None)]
+)
+def test_review_command_bwrap_needs_the_out_dir_and_the_worktree(
+    sut, tmp_path, out_dir, worktree
+):
     with pytest.raises(ValueError, match="needs the out dir and the worktree"):
         sut.review_command(
             make_candidate(sut, number=7),
@@ -752,10 +901,19 @@ def test_bwrap_runner_falls_back_to_the_local_bin(sut, mocker):
     assert sut.bwrap_runner() == str(Path.home() / "bin" / "pi-review-bwrap")
 
 
-def test_run_review_wraps_the_session_when_the_bwrap_runner_is_selected(sut, tmp_path, mocker):
+def test_run_review_wraps_the_session_when_the_bwrap_runner_is_selected(
+    sut, tmp_path, mocker
+):
     patch_checkout(mocker, sut)
     popen = fake_session(mocker, sut)
-    sut.run_review(make_candidate(sut, number=1), tmp_path, runner="bwrap", dry_run=True, log_dir=tmp_path, timeout=5)
+    sut.run_review(
+        make_candidate(sut, number=1),
+        tmp_path,
+        runner="bwrap",
+        dry_run=True,
+        log_dir=tmp_path,
+        timeout=5,
+    )
     assert popen.call_args.args[0][0] == sut.bwrap_runner()
     assert str(tmp_path) in popen.call_args.args[0]
 
@@ -764,7 +922,9 @@ def test_review_command_never_lets_a_session_run_pr_code(sut, tmp_path):
     cand = make_candidate(sut, number=7)
     for runner in ("pi", "opencode"):
         for dry_run in (True, False):
-            assert sut.review_command(cand, tmp_path, runner=runner, dry_run=dry_run)[-1].endswith("--no-test-run")
+            assert sut.review_command(cand, tmp_path, runner=runner, dry_run=dry_run)[
+                -1
+            ].endswith("--no-test-run")
 
 
 @pytest.mark.parametrize(
@@ -781,7 +941,9 @@ def test_review_succeeded(sut, returncode, output, expected):
 
 
 def test_review_skipped_detects_the_marker(sut):
-    assert sut.review_skipped("--- REVIEW SKIPPED (github o/r#1, nothing new) ---") is True
+    assert (
+        sut.review_skipped("--- REVIEW SKIPPED (github o/r#1, nothing new) ---") is True
+    )
     assert sut.review_skipped("Verdict: APPROVE") is False
 
 
@@ -799,50 +961,82 @@ def test_skip_cache_round_trip_and_malformed_cache(sut, tmp_path):
 def test_record_skip_keys_the_head_by_repo_and_number(sut, tmp_path):
     cache = tmp_path / "skipped.json"
     skips: dict[str, str] = {}
-    sut.record_skip(cache, make_candidate(sut, number=7, repo="o/r"), make_state(sut, head="abc"), skips)
+    sut.record_skip(
+        cache,
+        make_candidate(sut, number=7, repo="o/r"),
+        make_state(sut, head="abc"),
+        skips,
+    )
     head, stamp = sut.skip_record(sut.load_skips(cache)["o/r#7"])
     assert head == "abc"
     assert len(stamp) == len("2026-12-04T20:00:00Z")
 
 
-def test_post_and_confirm_refuses_a_second_review_on_the_same_head(sut, tmp_path, mocker):
+def test_post_and_confirm_refuses_a_second_review_on_the_same_head(
+    sut, tmp_path, mocker
+):
     mocker.patch.object(
         sut,
         "read_handover",
-        return_value=sut.Handover(directory=tmp_path, event="APPROVE", body="", inline=(), replies=()),
+        return_value=sut.Handover(
+            directory=tmp_path, event="APPROVE", body="", inline=(), replies=()
+        ),
     )
     post = mocker.patch.object(sut, "post_handover")
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, head="abc", reviewed_on_head=True))
+    mocker.patch.object(
+        sut, "pr_state", return_value=make_state(sut, head="abc", reviewed_on_head=True)
+    )
     ok, reason = sut.post_and_confirm(
-        make_candidate(sut), tmp_path, "bot", make_outcome(sut, ok=True, log=str(tmp_path))
+        make_candidate(sut),
+        tmp_path,
+        "bot",
+        make_outcome(sut, ok=True, log=str(tmp_path)),
     )
     assert (ok, reason) == (True, "already reviewed on abc")
     assert post.call_count == 0
 
 
 def test_confirm_posted_accepts_a_skip_without_a_review(sut, mocker):
-    mocker.patch.object(sut, "pr_state", side_effect=AssertionError("a skip needs no API lookup"))
+    mocker.patch.object(
+        sut, "pr_state", side_effect=AssertionError("a skip needs no API lookup")
+    )
 
-    assert sut.confirm_posted(make_candidate(sut), "bot", make_outcome(sut, ok=True, skipped=True), dry_run=False) == (
+    assert sut.confirm_posted(
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=True, skipped=True),
+        dry_run=False,
+    ) == (
         True,
         "",
     )
 
 
 def test_confirm_posted_rejects_a_skip_that_failed(sut, mocker):
-    mocker.patch.object(sut, "pr_state", side_effect=AssertionError("a skip needs no API lookup"))
+    mocker.patch.object(
+        sut, "pr_state", side_effect=AssertionError("a skip needs no API lookup")
+    )
 
-    assert sut.confirm_posted(make_candidate(sut), "bot", make_outcome(sut, ok=False, skipped=True), dry_run=False) == (
+    assert sut.confirm_posted(
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=False, skipped=True),
+        dry_run=False,
+    ) == (
         False,
         "",
     )
 
 
 def test_confirm_posted_keeps_a_dry_run_single_shot(sut, mocker):
-    read = mocker.patch.object(sut, "pr_state", side_effect=AssertionError("a dry run needs no lookup"))
+    read = mocker.patch.object(
+        sut, "pr_state", side_effect=AssertionError("a dry run needs no lookup")
+    )
     waits = mocker.patch.object(sut, "pause")
 
-    assert sut.confirm_posted(make_candidate(sut), "bot", make_outcome(sut, ok=True), dry_run=True) == (True, "")
+    assert sut.confirm_posted(
+        make_candidate(sut), "bot", make_outcome(sut, ok=True), dry_run=True
+    ) == (True, "")
     read.assert_not_called()
     waits.assert_not_called()
 
@@ -859,16 +1053,22 @@ def test_confirm_posted_retries_until_the_review_is_visible(sut, mocker):
         ],
     )
 
-    assert sut.confirm_posted(make_candidate(sut), "bot", make_outcome(sut, ok=False), dry_run=False) == (True, "")
+    assert sut.confirm_posted(
+        make_candidate(sut), "bot", make_outcome(sut, ok=False), dry_run=False
+    ) == (True, "")
     assert read.call_count == 3
-    assert [entry.args[0] for entry in waits.call_args_list] == list(sut.CONFIRM_WAITS_S)
+    assert [entry.args[0] for entry in waits.call_args_list] == list(
+        sut.CONFIRM_WAITS_S
+    )
 
 
 def test_confirm_posted_gives_up_after_the_last_attempt(sut, mocker):
     mocker.patch.object(sut, "pause")
     read = mocker.patch.object(sut, "pr_state", return_value=make_state(sut, head="h1"))
 
-    assert sut.confirm_posted(make_candidate(sut), "bot", make_outcome(sut, ok=False), dry_run=False) == (
+    assert sut.confirm_posted(
+        make_candidate(sut), "bot", make_outcome(sut, ok=False), dry_run=False
+    ) == (
         False,
         "review not visible on h1",
     )
@@ -890,7 +1090,9 @@ def test_discover_checkouts_maps_only_github_remotes(sut, tmp_path, mocker):
     mocker.patch.object(
         sut,
         "run",
-        side_effect=lambda cmd, **_kw: MagicMock(returncode=0, stdout=remotes[str(Path(cmd[2]))], stderr=""),
+        side_effect=lambda cmd, **_kw: MagicMock(
+            returncode=0, stdout=remotes[str(Path(cmd[2]))], stderr=""
+        ),
     )
     found = sut.discover_checkouts([tmp_path])
     assert found == {"os-autoinst/openQA": first}
@@ -898,16 +1100,25 @@ def test_discover_checkouts_maps_only_github_remotes(sut, tmp_path, mocker):
 
 def test_ensure_checkout_prefers_local_and_can_refuse_clone(sut, tmp_path):
     local = tmp_path / "local"
-    assert sut.ensure_checkout("o/r", {"o/r": local}, tmp_path / "cache", allow_clone=False) == local
+    assert (
+        sut.ensure_checkout(
+            "o/r", {"o/r": local}, tmp_path / "cache", allow_clone=False
+        )
+        == local
+    )
     cached = tmp_path / "cache" / "o-r"
     cached.mkdir(parents=True)
-    assert sut.ensure_checkout("o/r", {}, tmp_path / "cache", allow_clone=False) == cached
+    assert (
+        sut.ensure_checkout("o/r", {}, tmp_path / "cache", allow_clone=False) == cached
+    )
     with pytest.raises(RuntimeError, match="no local checkout"):
         sut.ensure_checkout("o/missing", {}, tmp_path / "cache", allow_clone=False)
 
 
 def test_ensure_checkout_clones_when_allowed(sut, tmp_path, mocker):
-    run = mocker.patch.object(sut, "run", return_value=MagicMock(returncode=0, stderr=""))
+    run = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stderr="")
+    )
     target = sut.ensure_checkout("o/r", {}, tmp_path / "cache", allow_clone=True)
     assert target == tmp_path / "cache" / "o-r"
     assert run.call_args.args[0][:2] == ["git", "clone"]
@@ -922,9 +1133,13 @@ def test_fetch_pr_head_uses_pull_ref_and_reports_failure(sut, tmp_path, mocker):
         sut.fetch_pr_head(tmp_path, 8141)
 
 
-def test_review_command_opencode_resolves_relative_checkout_for_dir(sut, tmp_path, monkeypatch):
+def test_review_command_opencode_resolves_relative_checkout_for_dir(
+    sut, tmp_path, monkeypatch
+):
     monkeypatch.chdir(tmp_path)
-    cmd = sut.review_command(make_candidate(sut, number=7), Path("rel"), runner="opencode", dry_run=False)
+    cmd = sut.review_command(
+        make_candidate(sut, number=7), Path("rel"), runner="opencode", dry_run=False
+    )
     assert cmd[cmd.index("--dir") + 1] == str(tmp_path / "rel")
 
 
@@ -932,7 +1147,9 @@ def patch_checkout(mocker, sut, *states: set[str]):
     """Wire a session to a fake checkout: head fetch, workspace snapshots and the worktree."""
     mocker.patch.object(sut, "fetch_pr_head")
     mocker.patch.object(sut, "remove_worktree")
-    mocker.patch.object(sut, "create_worktree", return_value=Path("/tmp/os-autoinst-openQA-1"))
+    mocker.patch.object(
+        sut, "create_worktree", return_value=Path("/tmp/os-autoinst-openQA-1")
+    )
     return patch_workspace(mocker, sut, *states)
 
 
@@ -956,8 +1173,12 @@ def test_run_review_writes_log_and_detects_block(sut, tmp_path, mocker):
     patch_checkout(mocker, sut)
     fake_session(mocker, sut)
     log = tmp_path / "logs"
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=log, timeout=5)
-    assert outcome == sut.ReviewOutcome(ok=True, skipped=False, log=log / "os-autoinst-openQA-1.log")
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=log, timeout=5
+    )
+    assert outcome == sut.ReviewOutcome(
+        ok=True, skipped=False, log=log / "os-autoinst-openQA-1.log"
+    )
     assert outcome.log.exists()
 
 
@@ -965,7 +1186,10 @@ def test_review_withheld_detects_the_marker_and_its_reason(sut):
     output = "--- REVIEW WITHHELD (github o/r#1, claim gate refused the body: base64 blob) ---"
     assert sut.review_withheld(output) is True
     assert sut.withheld_reason(output) == "claim gate refused the body: base64 blob"
-    assert sut.review_withheld("--- REVIEW SKIPPED (github o/r#1, nothing new) ---") is False
+    assert (
+        sut.review_withheld("--- REVIEW SKIPPED (github o/r#1, nothing new) ---")
+        is False
+    )
     assert sut.withheld_reason("no marker") == "claim gate refused the body"
 
 
@@ -975,39 +1199,62 @@ def test_run_review_marks_a_withheld_session(sut, tmp_path, mocker):
         sut.subprocess,
         "Popen",
         side_effect=lambda _cmd, **kw: write_log(
-            kw["stdout"], "--- REVIEW WITHHELD (github o/r#1, claim gate refused the body) ---\n"
+            kw["stdout"],
+            "--- REVIEW WITHHELD (github o/r#1, claim gate refused the body) ---\n",
         ),
     )
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert (outcome.ok, outcome.skipped, outcome.withheld) == (False, False, True)
 
 
-def test_main_records_a_withheld_head_without_posting(sut, tmp_path, mocker, cache, capsys):
+def test_main_records_a_withheld_head_without_posting(
+    sut, tmp_path, mocker, cache, capsys
+):
     facts = make_facts(sut, number=1)
     write_ledger(sut, cache, [])
     patch_cycle(sut, mocker, [facts], checkouts={"os-autoinst/openQA": tmp_path})
     mocker.patch.object(sut, "pause")
     mocker.patch.object(sut, "pr_state", return_value=make_state(sut))
     withheld_log = tmp_path / "withheld.log"
-    withheld_log.write_text("--- REVIEW WITHHELD (github os-autoinst/openQA#1, base64 blob) ---\n", encoding="utf-8")
+    withheld_log.write_text(
+        "--- REVIEW WITHHELD (github os-autoinst/openQA#1, base64 blob) ---\n",
+        encoding="utf-8",
+    )
     mocker.patch.object(
         sut,
         "run_review",
-        return_value=sut.ReviewOutcome(ok=False, skipped=False, log=withheld_log, withheld=True),
+        return_value=sut.ReviewOutcome(
+            ok=False, skipped=False, log=withheld_log, withheld=True
+        ),
     )
     post = mocker.patch.object(sut, "post_handover")
-    code = sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+    code = sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     err = capsys.readouterr().err
     assert code == 0
     assert "withheld  os-autoinst/openQA#1" in err
     assert "base64 blob" in err
     assert post.call_count == 0
-    assert sut.skip_record(sut.load_skips(cache / sut.SKIP_LEDGER)["os-autoinst/openQA#1"])[0] == facts.state.head
+    assert (
+        sut.skip_record(
+            sut.load_skips(cache / sut.SKIP_LEDGER)["os-autoinst/openQA#1"]
+        )[0]
+        == facts.state.head
+    )
 
 
 def test_review_deferred_detects_the_marker(sut):
-    assert sut.review_deferred("--- REVIEW DEFERRED (github o/r#1, checks not run) ---") is True
-    assert sut.review_deferred("--- REVIEW SKIPPED (github o/r#1, nothing new) ---") is False
+    assert (
+        sut.review_deferred("--- REVIEW DEFERRED (github o/r#1, checks not run) ---")
+        is True
+    )
+    assert (
+        sut.review_deferred("--- REVIEW SKIPPED (github o/r#1, nothing new) ---")
+        is False
+    )
 
 
 def test_run_review_treats_a_deferred_session_as_skipped(sut, tmp_path, mocker):
@@ -1019,7 +1266,9 @@ def test_run_review_treats_a_deferred_session_as_skipped(sut, tmp_path, mocker):
             kw["stdout"], "--- REVIEW DEFERRED (github o/r#1, checks not run) ---\n"
         ),
     )
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert outcome.ok is True
     assert outcome.skipped is True
 
@@ -1029,9 +1278,13 @@ def test_run_review_reports_a_skipped_session(sut, tmp_path, mocker):
     mocker.patch.object(
         sut.subprocess,
         "Popen",
-        side_effect=lambda _cmd, **kw: write_log(kw["stdout"], "--- REVIEW SKIPPED (github o/r#1, nothing new) ---\n"),
+        side_effect=lambda _cmd, **kw: write_log(
+            kw["stdout"], "--- REVIEW SKIPPED (github o/r#1, nothing new) ---\n"
+        ),
     )
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert outcome.ok is True
     assert outcome.skipped is True
 
@@ -1061,25 +1314,35 @@ def test_run_review_kills_the_group_and_records_a_timeout(sut, tmp_path, mocker)
     popen = fake_session(mocker, sut, pid=4242)
     popen.return_value.wait.side_effect = [subprocess.TimeoutExpired(["pi"], 5), 0]
     popen.return_value.returncode = -sut.signal.SIGKILL
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert killpg.call_args.args == (4242, sut.signal.SIGKILL)
     assert outcome.ok is False
     assert outcome.skipped is False
     assert "REVIEW FAILED (timeout after 5s)" in outcome.log.read_text()
 
 
-def test_run_review_records_the_timeout_when_the_group_is_already_gone(sut, tmp_path, mocker):
+def test_run_review_records_the_timeout_when_the_group_is_already_gone(
+    sut, tmp_path, mocker
+):
     patch_checkout(mocker, sut)
     mocker.patch.object(sut.os, "killpg", side_effect=ProcessLookupError)
     popen = fake_session(mocker, sut)
     popen.return_value.wait.side_effect = [subprocess.TimeoutExpired(["pi"], 5), 0]
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert outcome.ok is False
     assert "REVIEW FAILED (timeout after 5s)" in outcome.log.read_text()
 
 
-def test_workspace_state_lists_dirty_paths_and_registered_worktrees(sut, tmp_path, fake_subprocess):
-    fake_subprocess.on(["git", "-C", str(tmp_path), "status"], stdout=" M src/a.c\n?? new.py\n")
+def test_workspace_state_lists_dirty_paths_and_registered_worktrees(
+    sut, tmp_path, fake_subprocess
+):
+    fake_subprocess.on(
+        ["git", "-C", str(tmp_path), "status"], stdout=" M src/a.c\n?? new.py\n"
+    )
     fake_subprocess.on(
         ["git", "-C", str(tmp_path), "worktree", "list"],
         stdout=f"worktree {tmp_path}\nHEAD abc\n\nworktree /tmp/pr-1\nHEAD def\n",
@@ -1109,31 +1372,46 @@ def test_workspace_state_raises_when_git_fails(sut, tmp_path, fake_subprocess, f
 def test_run_review_keeps_a_checkout_that_was_already_dirty(sut, tmp_path, mocker):
     patch_checkout(mocker, sut, {"dirty src/a.c"}, {"dirty src/a.c"})
     fake_session(mocker, sut)
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert outcome.ok is True
     assert not outcome.reason
 
 
 def test_run_review_fails_on_a_path_the_session_left_behind(sut, tmp_path, mocker):
-    patch_checkout(mocker, sut, {"dirty src/a.c"}, {"dirty src/a.c", "dirty planted.py"})
+    patch_checkout(
+        mocker, sut, {"dirty src/a.c"}, {"dirty src/a.c", "dirty planted.py"}
+    )
     fake_session(mocker, sut)
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert outcome.ok is False
     assert outcome.skipped is False
     assert outcome.reason == "workspace changed: dirty planted.py"
 
 
-def test_run_review_ignores_a_worktree_a_concurrent_batch_registered(sut, tmp_path, mocker):
+def test_run_review_ignores_a_worktree_a_concurrent_batch_registered(
+    sut, tmp_path, mocker
+):
     patch_checkout(mocker, sut, set(), {"worktree /tmp/os-autoinst-openQA-8182"})
     fake_session(mocker, sut)
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert outcome.ok is True
     assert not outcome.reason
 
 
 def test_workspace_changed_ignores_a_foreign_worktree(sut):
     before = {"dirty src/a.c"}
-    after = {"dirty src/a.c", "dirty planted.py", "worktree /tmp/a", "worktree /tmp/os-autoinst-openQA-1"}
+    after = {
+        "dirty src/a.c",
+        "dirty planted.py",
+        "worktree /tmp/a",
+        "worktree /tmp/os-autoinst-openQA-1",
+    }
     assert sut.workspace_changed(before, after, Path("/tmp/os-autoinst-openQA-1")) == [
         "dirty planted.py",
         "worktree /tmp/os-autoinst-openQA-1",
@@ -1144,7 +1422,9 @@ def test_run_review_fails_on_a_worktree_the_session_left_behind(sut, tmp_path, m
     patch_checkout(mocker, sut, set(), {"worktree /tmp/os-autoinst-openQA-1"})
     popen = fake_session(mocker, sut)
     popen.return_value.wait.side_effect = [subprocess.TimeoutExpired(["pi"], 5), 0]
-    outcome = sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    outcome = sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert outcome.ok is False
     assert outcome.reason == "workspace changed: worktree /tmp/os-autoinst-openQA-1"
 
@@ -1236,9 +1516,14 @@ def test_main_reports_nothing_owed_when_the_census_is_empty(sut, mocker, capsys)
     assert "nothing owed for os-autoinst" in capsys.readouterr().err
 
 
-def test_main_names_the_owner_scope_and_the_repos_when_nothing_is_owed(sut, mocker, capsys):
+def test_main_names_the_owner_scope_and_the_repos_when_nothing_is_owed(
+    sut, mocker, capsys
+):
     patch_cycle(sut, mocker, [])
-    assert sut.main(["--owner", "os-autoinst", "-R", "openSUSE/qem-bot", "--limit", "2"]) == 0
+    assert (
+        sut.main(["--owner", "os-autoinst", "-R", "openSUSE/qem-bot", "--limit", "2"])
+        == 0
+    )
     assert "nothing owed for os-autoinst/*, openSUSE/qem-bot" in capsys.readouterr().err
 
 
@@ -1260,13 +1545,17 @@ def patch_cycle(sut, mocker, facts, *, checkouts=None):
         mocker.patch.object(sut, "discover_checkouts", return_value=checkouts)
 
 
-def ledger_row(sut, *, stamp=None, repo="os-autoinst/openQA", number=1, cls="C1", outcome="ok"):
+def ledger_row(
+    sut, *, stamp=None, repo="os-autoinst/openQA", number=1, cls="C1", outcome="ok"
+):
     return f"{stamp or sut.stamp_now()},{repo},{number},cycle-1,{cls},2026-11-15T00:00:00Z,60,{outcome}"
 
 
 def write_ledger(sut, cache, rows):
     cache.mkdir(parents=True, exist_ok=True)
-    (cache / sut.WAITS_FILE).write_text("\n".join([sut.WAIT_HEADER, *rows]) + "\n", encoding="utf-8")
+    (cache / sut.WAITS_FILE).write_text(
+        "\n".join([sut.WAIT_HEADER, *rows]) + "\n", encoding="utf-8"
+    )
 
 
 def review_one(sut, mocker, tmp_path, facts, *, extra=()):
@@ -1274,24 +1563,38 @@ def review_one(sut, mocker, tmp_path, facts, *, extra=()):
     patch_cycle(sut, mocker, [facts], checkouts={"os-autoinst/openQA": tmp_path})
     mocker.patch.object(sut, "pause")
     mocker.patch.object(sut, "pr_state", return_value=make_state(sut))
-    run_review = mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
-    sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs"), *extra])
+    run_review = mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
+    sut.main(
+        [
+            "--owner",
+            "os-autoinst",
+            "--limit",
+            "1",
+            "--log-dir",
+            str(tmp_path / "logs"),
+            *extra,
+        ]
+    )
     return run_review
 
 
 def test_review_counts_reads_the_window_from_the_ledger(sut, tmp_path):
     path = tmp_path / sut.WAITS_FILE
     path.write_text(
-        "\n".join([
-            sut.WAIT_HEADER,
-            ledger_row(sut, number=1),
-            ledger_row(sut, number=1),
-            ledger_row(sut, number=2),
-            ledger_row(sut, number=3, stamp="2020-01-01T00:00:00Z"),
-            "junk",
-            f"{sut.stamp_now()},os-autoinst/openQA,not-a-number,cycle-1,C1,2026-11-15T00:00:00Z,60",
-            "",
-        ])
+        "\n".join(
+            [
+                sut.WAIT_HEADER,
+                ledger_row(sut, number=1),
+                ledger_row(sut, number=1),
+                ledger_row(sut, number=2),
+                ledger_row(sut, number=3, stamp="2020-01-01T00:00:00Z"),
+                "junk",
+                f"{sut.stamp_now()},os-autoinst/openQA,not-a-number,cycle-1,C1,2026-11-15T00:00:00Z,60",
+                "",
+            ]
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -1305,13 +1608,17 @@ def test_review_counts_tolerates_a_missing_ledger(sut, tmp_path):
 
 
 def test_main_reviews_a_pr_just_below_the_per_pr_cap(sut, tmp_path, mocker, cache):
-    write_ledger(sut, cache, [ledger_row(sut, number=1) for _ in range(sut.QUOTA_PER_PR - 1)])
+    write_ledger(
+        sut, cache, [ledger_row(sut, number=1) for _ in range(sut.QUOTA_PER_PR - 1)]
+    )
     run_review = review_one(sut, mocker, tmp_path, make_facts(sut, number=1))
     assert run_review.call_count == 1
 
 
 def test_main_skips_a_pr_at_the_per_pr_cap(sut, tmp_path, mocker, cache, capsys):
-    write_ledger(sut, cache, [ledger_row(sut, number=1) for _ in range(sut.QUOTA_PER_PR)])
+    write_ledger(
+        sut, cache, [ledger_row(sut, number=1) for _ in range(sut.QUOTA_PER_PR)]
+    )
     run_review = review_one(sut, mocker, tmp_path, make_facts(sut, number=1))
     err = capsys.readouterr().err
     assert run_review.call_count == 0
@@ -1319,22 +1626,35 @@ def test_main_skips_a_pr_at_the_per_pr_cap(sut, tmp_path, mocker, cache, capsys)
 
 
 def test_main_does_not_count_rows_outside_the_window(sut, tmp_path, mocker, cache):
-    write_ledger(sut, cache, [ledger_row(sut, stamp="2020-01-01T00:00:00Z") for _ in range(sut.QUOTA_PER_PR)])
+    write_ledger(
+        sut,
+        cache,
+        [
+            ledger_row(sut, stamp="2020-01-01T00:00:00Z")
+            for _ in range(sut.QUOTA_PER_PR)
+        ],
+    )
     run_review = review_one(sut, mocker, tmp_path, make_facts(sut, number=1))
     assert run_review.call_count == 1
 
 
 def test_main_does_not_let_recheck_bypass_the_cap(sut, tmp_path, mocker, cache, capsys):
     write_ledger(sut, cache, [ledger_row(sut) for _ in range(sut.QUOTA_PER_PR)])
-    run_review = review_one(sut, mocker, tmp_path, make_facts(sut, number=1), extra=("--recheck",))
+    run_review = review_one(
+        sut, mocker, tmp_path, make_facts(sut, number=1), extra=("--recheck",)
+    )
     assert run_review.call_count == 0
     assert "quota" in capsys.readouterr().err
 
 
-def test_cycle_re_reads_the_quota_before_each_head(sut, tmp_path, mocker, cache, capsys):
+def test_cycle_re_reads_the_quota_before_each_head(
+    sut, tmp_path, mocker, cache, capsys
+):
     """A shard's own rows are not the only ones: another shard can exhaust the cap between heads."""
     write_ledger(sut, cache, [])
-    counts = mocker.patch.object(sut, "review_counts", return_value=({}, sut.QUOTA_GLOBAL, sut.QUOTA_GLOBAL))
+    counts = mocker.patch.object(
+        sut, "review_counts", return_value=({}, sut.QUOTA_GLOBAL, sut.QUOTA_GLOBAL)
+    )
     run_review = review_one(sut, mocker, tmp_path, make_facts(sut, number=1))
     err = capsys.readouterr().err
     assert run_review.call_count == 0
@@ -1386,21 +1706,31 @@ def test_facts_from_node_carries_the_diff_size(sut):
     assert facts.changed_lines == 42
 
 
-def test_create_worktree_adds_a_detached_worktree_at_the_fetched_head(sut, tmp_path, fake_subprocess):
+def test_create_worktree_adds_a_detached_worktree_at_the_fetched_head(
+    sut, tmp_path, fake_subprocess
+):
     fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "add"], stdout="")
-    cand = sut.Candidate("os-autoinst/openQA", 7, "A change", "okurz", "2026-01-01T00:00:00Z")
+    cand = sut.Candidate(
+        "os-autoinst/openQA", 7, "A change", "okurz", "2026-01-01T00:00:00Z"
+    )
     path = sut.create_worktree(tmp_path, cand)
     assert path == Path("/tmp/os-autoinst-openQA-7")
-    assert fake_subprocess.commands(["git", "-C", str(tmp_path), "worktree", "add"])[0][-2:] == [
+    assert fake_subprocess.commands(["git", "-C", str(tmp_path), "worktree", "add"])[0][
+        -2:
+    ] == [
         str(path),
         "FETCH_HEAD",
     ]
 
 
-def test_create_worktree_clears_a_leftover_path_first(sut, tmp_path, fake_subprocess, mocker):
+def test_create_worktree_clears_a_leftover_path_first(
+    sut, tmp_path, fake_subprocess, mocker
+):
     stale = tmp_path / "os-autoinst-openQA-7"
     stale.mkdir()
-    cand = sut.Candidate("os-autoinst/openQA", 7, "A change", "okurz", "2026-01-01T00:00:00Z")
+    cand = sut.Candidate(
+        "os-autoinst/openQA", 7, "A change", "okurz", "2026-01-01T00:00:00Z"
+    )
     fake_subprocess.on(["git", "-C", str(tmp_path), "worktree"], stdout="")
     remove = mocker.patch.object(sut, "remove_worktree")
     sut.create_worktree(tmp_path, cand, root=tmp_path)
@@ -1408,21 +1738,35 @@ def test_create_worktree_clears_a_leftover_path_first(sut, tmp_path, fake_subpro
 
 
 def test_create_worktree_reports_a_git_failure(sut, tmp_path, fake_subprocess):
-    fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "add"], stderr="no such ref", returncode=128)
-    cand = sut.Candidate("os-autoinst/openQA", 7, "A change", "okurz", "2026-01-01T00:00:00Z")
-    with pytest.raises(RuntimeError, match="cannot create a worktree for #7: no such ref"):
+    fake_subprocess.on(
+        ["git", "-C", str(tmp_path), "worktree", "add"],
+        stderr="no such ref",
+        returncode=128,
+    )
+    cand = sut.Candidate(
+        "os-autoinst/openQA", 7, "A change", "okurz", "2026-01-01T00:00:00Z"
+    )
+    with pytest.raises(
+        RuntimeError, match="cannot create a worktree for #7: no such ref"
+    ):
         sut.create_worktree(tmp_path, cand)
 
 
-def test_remove_worktree_unregisters_and_deletes_the_directory(sut, tmp_path, fake_subprocess):
+def test_remove_worktree_unregisters_and_deletes_the_directory(
+    sut, tmp_path, fake_subprocess
+):
     path = tmp_path / "os-autoinst-openQA-7"
     path.mkdir()
     (path / "planted.py").write_text("x\n", encoding="utf-8")
     fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "remove"], stdout="")
-    fake_subprocess.on(["git", "-C", str(tmp_path), "rev-parse"], stdout=f"{tmp_path}/.git\n")
+    fake_subprocess.on(
+        ["git", "-C", str(tmp_path), "rev-parse"], stdout=f"{tmp_path}/.git\n"
+    )
     fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "prune"], stdout="")
     sut.remove_worktree(tmp_path, path)
-    assert fake_subprocess.commands(["git", "-C", str(tmp_path), "worktree", "remove"])[0][:6] == [
+    assert fake_subprocess.commands(["git", "-C", str(tmp_path), "worktree", "remove"])[
+        0
+    ][:6] == [
         "git",
         "-C",
         str(tmp_path),
@@ -1433,14 +1777,20 @@ def test_remove_worktree_unregisters_and_deletes_the_directory(sut, tmp_path, fa
     assert not path.exists()
 
 
-def test_remove_worktree_tolerates_a_path_that_is_already_gone(sut, tmp_path, fake_subprocess):
+def test_remove_worktree_tolerates_a_path_that_is_already_gone(
+    sut, tmp_path, fake_subprocess
+):
     fake_subprocess.on(["git", "-C", str(tmp_path), "worktree"], stdout="")
-    fake_subprocess.on(["git", "-C", str(tmp_path), "rev-parse"], stdout=f"{tmp_path}/.git\n")
+    fake_subprocess.on(
+        ["git", "-C", str(tmp_path), "rev-parse"], stdout=f"{tmp_path}/.git\n"
+    )
     sut.remove_worktree(tmp_path, tmp_path / "gone")
     assert not (tmp_path / "gone").exists()
 
 
-def test_remove_worktree_drops_a_registration_the_session_locked(sut, tmp_path, fake_subprocess):
+def test_remove_worktree_drops_a_registration_the_session_locked(
+    sut, tmp_path, fake_subprocess
+):
     path = tmp_path / "os-autoinst-openQA-7"
     path.mkdir()
     common = tmp_path / ".git"
@@ -1451,7 +1801,9 @@ def test_remove_worktree_drops_a_registration_the_session_locked(sut, tmp_path, 
     sut.remove_worktree(tmp_path, path)
     assert not path.exists()
     assert not admin.exists()
-    assert fake_subprocess.commands(["git", "-C", str(tmp_path), "worktree", "remove"])[0][:7] == [
+    assert fake_subprocess.commands(["git", "-C", str(tmp_path), "worktree", "remove"])[
+        0
+    ][:7] == [
         "git",
         "-C",
         str(tmp_path),
@@ -1462,9 +1814,13 @@ def test_remove_worktree_drops_a_registration_the_session_locked(sut, tmp_path, 
     ]
 
 
-def test_remove_worktree_keeps_going_when_git_cannot_name_its_directory(sut, tmp_path, fake_subprocess):
+def test_remove_worktree_keeps_going_when_git_cannot_name_its_directory(
+    sut, tmp_path, fake_subprocess
+):
     fake_subprocess.on(["git", "-C", str(tmp_path), "worktree"], stdout="")
-    fake_subprocess.on(["git", "-C", str(tmp_path), "rev-parse"], stderr="fatal\n", returncode=128)
+    fake_subprocess.on(
+        ["git", "-C", str(tmp_path), "rev-parse"], stderr="fatal\n", returncode=128
+    )
     sut.remove_worktree(tmp_path, tmp_path / "gone")
     assert fake_subprocess.commands(["git", "-C", str(tmp_path), "worktree", "prune"])
 
@@ -1472,15 +1828,30 @@ def test_remove_worktree_keeps_going_when_git_cannot_name_its_directory(sut, tmp
 def test_run_review_hands_the_worktree_to_the_session(sut, tmp_path, mocker):
     patch_checkout(mocker, sut)
     popen = fake_session(mocker, sut)
-    sut.run_review(make_candidate(sut, number=1), tmp_path, dry_run=True, log_dir=tmp_path, timeout=5)
-    assert popen.call_args.kwargs["env"]["REVIEW_BOT_WORKTREE"] == "/tmp/os-autoinst-openQA-1"
+    sut.run_review(
+        make_candidate(sut, number=1),
+        tmp_path,
+        dry_run=True,
+        log_dir=tmp_path,
+        timeout=5,
+    )
+    assert (
+        popen.call_args.kwargs["env"]["REVIEW_BOT_WORKTREE"]
+        == "/tmp/os-autoinst-openQA-1"
+    )
 
 
 def test_run_review_removes_the_worktree_after_the_session(sut, tmp_path, mocker):
     patch_checkout(mocker, sut)
     fake_session(mocker, sut)
     remove = mocker.patch.object(sut, "remove_worktree")
-    sut.run_review(make_candidate(sut, number=1), tmp_path, dry_run=True, log_dir=tmp_path, timeout=5)
+    sut.run_review(
+        make_candidate(sut, number=1),
+        tmp_path,
+        dry_run=True,
+        log_dir=tmp_path,
+        timeout=5,
+    )
     remove.assert_called_once_with(tmp_path, Path("/tmp/os-autoinst-openQA-1"))
 
 
@@ -1490,7 +1861,13 @@ def test_run_review_removes_the_worktree_after_a_timeout(sut, tmp_path, mocker):
     popen = fake_session(mocker, sut)
     popen.return_value.wait.side_effect = [subprocess.TimeoutExpired(["pi"], 5), 0]
     remove = mocker.patch.object(sut, "remove_worktree")
-    sut.run_review(make_candidate(sut, number=1), tmp_path, dry_run=True, log_dir=tmp_path, timeout=5)
+    sut.run_review(
+        make_candidate(sut, number=1),
+        tmp_path,
+        dry_run=True,
+        log_dir=tmp_path,
+        timeout=5,
+    )
     remove.assert_called_once_with(tmp_path, Path("/tmp/os-autoinst-openQA-1"))
 
 
@@ -1502,7 +1879,9 @@ def test_runner_env_carries_the_worktree_only_when_given(sut, tmp_path):
 
 def handover_fixture(directory, *, event="APPROVE", body="", inline=None, replies=None):
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "gate.json").write_text(json.dumps({"event": event, "body": body}), encoding="utf-8")
+    (directory / "gate.json").write_text(
+        json.dumps({"event": event, "body": body}), encoding="utf-8"
+    )
     (directory / "inline.json").write_text(json.dumps(inline or []), encoding="utf-8")
     (directory / "replies.json").write_text(json.dumps(replies or []), encoding="utf-8")
     return directory
@@ -1523,7 +1902,9 @@ def test_read_handover_loads_the_verdict_body_and_comments(sut, tmp_path):
 
 
 def test_read_handover_tolerates_missing_comment_files(sut, tmp_path):
-    (tmp_path / "gate.json").write_text(json.dumps({"event": "COMMENT"}), encoding="utf-8")
+    (tmp_path / "gate.json").write_text(
+        json.dumps({"event": "COMMENT"}), encoding="utf-8"
+    )
     handover = sut.read_handover(make_candidate(sut), tmp_path)
     assert handover.inline == ()
     assert not handover.body
@@ -1541,7 +1922,9 @@ def test_read_handover_refuses_a_broken_gate(sut, tmp_path):
 
 
 def test_read_handover_refuses_an_unknown_verdict(sut, tmp_path):
-    (tmp_path / "gate.json").write_text(json.dumps({"event": "MERGE"}), encoding="utf-8")
+    (tmp_path / "gate.json").write_text(
+        json.dumps({"event": "MERGE"}), encoding="utf-8"
+    )
     with pytest.raises(RuntimeError, match="names no valid verdict: MERGE"):
         sut.read_handover(make_candidate(sut), tmp_path)
 
@@ -1553,14 +1936,25 @@ def test_gate_args_point_at_every_handover_file(sut, tmp_path):
     assert args[args.index("--event") + 1] == "APPROVE"
     assert "--scan-injection" in args
     assert "--strict-evidence" in args
-    for name in ("draft.md", "report.md", "threads.json", "replies.json", "inline.json", "evidence.log"):
+    for name in (
+        "draft.md",
+        "report.md",
+        "threads.json",
+        "replies.json",
+        "inline.json",
+        "evidence.log",
+    ):
         assert str(tmp_path / name) in args
     assert args[-1] == "--json"
 
 
 def test_revalidate_reports_the_gate_error(sut, tmp_path, mocker):
     handover = sut.Handover(tmp_path, "APPROVE", "", (), ())
-    mocker.patch.object(sut, "run", return_value=MagicMock(returncode=1, stdout="ERROR hit\n", stderr=""))
+    mocker.patch.object(
+        sut,
+        "run",
+        return_value=MagicMock(returncode=1, stdout="ERROR hit\n", stderr=""),
+    )
     ok, message = sut.revalidate(make_candidate(sut), handover)
     assert ok is False
     assert "ERROR hit" in message
@@ -1569,29 +1963,42 @@ def test_revalidate_reports_the_gate_error(sut, tmp_path, mocker):
 def test_revalidate_returns_the_composed_body(sut, tmp_path, mocker):
     handover = sut.Handover(tmp_path, "COMMENT", "", (), ())
     mocker.patch.object(
-        sut, "run", return_value=MagicMock(returncode=0, stdout=json.dumps({"body": "composed"}), stderr="")
+        sut,
+        "run",
+        return_value=MagicMock(
+            returncode=0, stdout=json.dumps({"body": "composed"}), stderr=""
+        ),
     )
     assert sut.revalidate(make_candidate(sut), handover) == (True, "composed")
 
 
 def test_reply_args_address_the_thread(sut):
-    args = sut.reply_args(make_candidate(sut, number=7), {"id": 5, "body": "Still open."})
+    args = sut.reply_args(
+        make_candidate(sut, number=7), {"id": 5, "body": "Still open."}
+    )
     assert args[:4] == [sut.gh_as_bot(), "api", "-X", "POST"]
     assert args[4] == "repos/os-autoinst/openQA/pulls/7/comments/5/replies"
     assert args[5:] == ["-f", "body=Still open."]
 
 
 def test_reply_args_edit_the_bots_own_comment(sut):
-    args = sut.reply_args(make_candidate(sut, number=7), {"id": 5, "comment": 99, "body": "Still open."})
+    args = sut.reply_args(
+        make_candidate(sut, number=7), {"id": 5, "comment": 99, "body": "Still open."}
+    )
     assert args[:4] == [sut.gh_as_bot(), "api", "-X", "PATCH"]
     assert args[4] == "repos/os-autoinst/openQA/pulls/comments/99"
     assert args[5:] == ["-f", "body=Still open."]
 
 
 def test_reply_landed_reads_the_edited_comment(sut, mocker):
-    run = mocker.patch.object(sut, "run", return_value=MagicMock(returncode=0, stdout="99\n", stderr=""))
+    run = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stdout="99\n", stderr="")
+    )
 
-    assert sut.reply_landed(make_candidate(sut, number=7), {"id": 5, "comment": 99}) is True
+    assert (
+        sut.reply_landed(make_candidate(sut, number=7), {"id": 5, "comment": 99})
+        is True
+    )
     assert run.call_args.args[0][2] == "repos/os-autoinst/openQA/pulls/comments/99"
 
 
@@ -1602,7 +2009,13 @@ def test_review_payload_carries_the_inline_comments(sut):
         "A body.",
         ({"path": "t/01.t", "line": 3, "body": "inline"},),
     )
-    assert payload[:5] == [sut.gh_as_bot(), "api", "-X", "POST", "repos/os-autoinst/openQA/pulls/7/reviews"]
+    assert payload[:5] == [
+        sut.gh_as_bot(),
+        "api",
+        "-X",
+        "POST",
+        "repos/os-autoinst/openQA/pulls/7/reviews",
+    ]
     assert "event=REQUEST_CHANGES" in payload
     assert "body=A body." in payload
     assert "comments[][path]=t/01.t" in payload
@@ -1617,7 +2030,9 @@ def test_review_payload_leaves_out_an_empty_body(sut):
 
 def test_post_handover_refuses_a_rejected_draft(sut, tmp_path, mocker):
     handover = sut.Handover(tmp_path, "APPROVE", "", (), ({"id": 5, "body": "x"}))
-    mocker.patch.object(sut, "revalidate", return_value=(False, "injection attempt in PR body"))
+    mocker.patch.object(
+        sut, "revalidate", return_value=(False, "injection attempt in PR body")
+    )
     command = mocker.patch.object(sut, "run")
     ok, reason = sut.post_handover(make_candidate(sut), handover)
     assert ok is False
@@ -1627,31 +2042,45 @@ def test_post_handover_refuses_a_rejected_draft(sut, tmp_path, mocker):
 
 def test_post_handover_posts_replies_before_one_review(sut, tmp_path, mocker):
     handover = sut.Handover(
-        tmp_path, "REQUEST_CHANGES", "", ({"path": "a", "line": 1, "body": "b"},), ({"id": 5, "body": "x"},)
+        tmp_path,
+        "REQUEST_CHANGES",
+        "",
+        ({"path": "a", "line": 1, "body": "b"},),
+        ({"id": 5, "body": "x"},),
     )
     mocker.patch.object(sut, "revalidate", return_value=(True, "composed body"))
-    command = mocker.patch.object(sut, "run", return_value=MagicMock(returncode=0, stdout="", stderr=""))
+    command = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stdout="", stderr="")
+    )
     assert sut.post_handover(make_candidate(sut), handover) == (True, "")
     assert "replies" in " ".join(command.call_args_list[0].args[0])
     assert command.call_args.args[0][4].endswith("/reviews")
 
 
-def test_post_handover_aborts_before_the_review_when_a_reply_did_not_land(sut, tmp_path, mocker):
+def test_post_handover_aborts_before_the_review_when_a_reply_did_not_land(
+    sut, tmp_path, mocker
+):
     handover = sut.Handover(tmp_path, "COMMENT", "", (), ({"id": 5, "body": "x"},))
     mocker.patch.object(sut, "revalidate", return_value=(True, "body"))
     mocker.patch.object(sut, "reply_landed", return_value=False)
-    command = mocker.patch.object(sut, "run", return_value=MagicMock(returncode=1, stdout="", stderr="502"))
+    command = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=1, stdout="", stderr="502")
+    )
     ok, reason = sut.post_handover(make_candidate(sut), handover)
     assert ok is False
     assert "reply 5 did not land" in reason
     assert command.call_count == 1
 
 
-def test_post_handover_accepts_a_reply_that_landed_despite_the_error(sut, tmp_path, mocker):
+def test_post_handover_accepts_a_reply_that_landed_despite_the_error(
+    sut, tmp_path, mocker
+):
     handover = sut.Handover(tmp_path, "COMMENT", "", (), ({"id": 5, "body": "x"},))
     mocker.patch.object(sut, "revalidate", return_value=(True, "body"))
     mocker.patch.object(sut, "reply_landed", return_value=True)
-    command = mocker.patch.object(sut, "run", return_value=MagicMock(returncode=1, stdout="", stderr="502"))
+    command = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=1, stdout="", stderr="502")
+    )
     ok, reason = sut.post_handover(make_candidate(sut), handover)
     assert ok is False
     assert "review post failed" in reason
@@ -1659,39 +2088,87 @@ def test_post_handover_accepts_a_reply_that_landed_despite_the_error(sut, tmp_pa
 
 
 def test_confirm_posted_makes_no_forge_write(sut, mocker):
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True))
+    mocker.patch.object(
+        sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True)
+    )
     run = mocker.patch.object(sut, "run")
 
     assert sut.confirm_posted(
-        make_candidate(sut, number=7), "os-autoinst-review", make_outcome(sut, ok=True), dry_run=False
+        make_candidate(sut, number=7),
+        "os-autoinst-review",
+        make_outcome(sut, ok=True),
+        dry_run=False,
     ) == (True, "")
     assert run.call_count == 0
 
 
 def test_reply_landed_reads_the_thread(sut, mocker):
-    mocker.patch.object(sut, "run", return_value=MagicMock(returncode=0, stdout="99\n", stderr=""))
+    mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stdout="99\n", stderr="")
+    )
     assert sut.reply_landed(make_candidate(sut), {"id": 5}) is True
-    mocker.patch.object(sut, "run", return_value=MagicMock(returncode=0, stdout="", stderr=""))
+    mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stdout="", stderr="")
+    )
     assert sut.reply_landed(make_candidate(sut), {"id": 5}) is False
 
 
 def test_post_from_host_is_the_bwrap_runner_outside_a_dry_run(sut):
-    assert sut.post_from_host(argparse.Namespace(runner="bwrap", dry_run=False, no_post=False)) is True
-    assert sut.post_from_host(argparse.Namespace(runner="bwrap", dry_run=True, no_post=False)) is False
-    assert sut.post_from_host(argparse.Namespace(runner="pi", dry_run=False, no_post=False)) is False
-    assert sut.post_from_host(argparse.Namespace(runner="bwrap", dry_run=False, no_post=True)) is False
+    assert (
+        sut.post_from_host(
+            argparse.Namespace(runner="bwrap", dry_run=False, no_post=False)
+        )
+        is True
+    )
+    assert (
+        sut.post_from_host(
+            argparse.Namespace(runner="bwrap", dry_run=True, no_post=False)
+        )
+        is False
+    )
+    assert (
+        sut.post_from_host(
+            argparse.Namespace(runner="pi", dry_run=False, no_post=False)
+        )
+        is False
+    )
+    assert (
+        sut.post_from_host(
+            argparse.Namespace(runner="bwrap", dry_run=False, no_post=True)
+        )
+        is False
+    )
 
 
 def test_handover_mode_covers_the_sandbox_and_the_no_post_run(sut):
-    assert sut.handover_mode(argparse.Namespace(runner="bwrap", dry_run=False, no_post=False)) is True
-    assert sut.handover_mode(argparse.Namespace(runner="bwrap", dry_run=True, no_post=False)) is False
-    assert sut.handover_mode(argparse.Namespace(runner="pi", dry_run=True, no_post=True)) is True
+    assert (
+        sut.handover_mode(
+            argparse.Namespace(runner="bwrap", dry_run=False, no_post=False)
+        )
+        is True
+    )
+    assert (
+        sut.handover_mode(
+            argparse.Namespace(runner="bwrap", dry_run=True, no_post=False)
+        )
+        is False
+    )
+    assert (
+        sut.handover_mode(argparse.Namespace(runner="pi", dry_run=True, no_post=True))
+        is True
+    )
 
 
 def test_review_candidate_posts_a_validated_handover(sut, tmp_path, mocker):
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"))
-    mocker.patch.object(sut, "read_handover", return_value=sut.Handover(tmp_path, "APPROVE", "", (), ()))
+    mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"),
+    )
+    mocker.patch.object(
+        sut, "read_handover", return_value=sut.Handover(tmp_path, "APPROVE", "", (), ())
+    )
     post = mocker.patch.object(sut, "post_handover", return_value=(True, ""))
     mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
     args = review_args()
@@ -1713,10 +2190,20 @@ def test_review_candidate_posts_a_validated_handover(sut, tmp_path, mocker):
 
 def test_review_candidate_reports_a_failed_post(sut, tmp_path, mocker, capsys):
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"))
-    mocker.patch.object(sut, "read_handover", return_value=sut.Handover(tmp_path, "APPROVE", "", (), ()))
-    mocker.patch.object(sut, "post_handover", return_value=(False, "reply 5 did not land"))
-    mocker.patch.object(sut, "confirm_posted", side_effect=AssertionError("nothing to confirm"))
+    mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"),
+    )
+    mocker.patch.object(
+        sut, "read_handover", return_value=sut.Handover(tmp_path, "APPROVE", "", (), ())
+    )
+    mocker.patch.object(
+        sut, "post_handover", return_value=(False, "reply 5 did not land")
+    )
+    mocker.patch.object(
+        sut, "confirm_posted", side_effect=AssertionError("nothing to confirm")
+    )
     args = review_args()
     args.runner = "bwrap"
     ok = sut.review_candidate(
@@ -1736,9 +2223,17 @@ def test_review_candidate_reports_a_failed_post(sut, tmp_path, mocker, capsys):
 
 def test_review_candidate_reports_a_rejected_handover(sut, tmp_path, mocker, capsys):
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"))
-    mocker.patch.object(sut, "read_handover", side_effect=RuntimeError("no usable handover for #1"))
-    mocker.patch.object(sut, "confirm_posted", side_effect=AssertionError("nothing to confirm"))
+    mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"),
+    )
+    mocker.patch.object(
+        sut, "read_handover", side_effect=RuntimeError("no usable handover for #1")
+    )
+    mocker.patch.object(
+        sut, "confirm_posted", side_effect=AssertionError("nothing to confirm")
+    )
     args = review_args()
     args.runner = "bwrap"
     ok = sut.review_candidate(
@@ -1772,7 +2267,9 @@ def test_review_command_asks_the_session_for_a_handover(sut, tmp_path):
 
 
 def test_runner_env_keeps_the_write_gate_closed_for_a_handover(sut, tmp_path):
-    env = sut.runner_env(dry_run=False, out_dir=tmp_path, handover=tmp_path / "handover")
+    env = sut.runner_env(
+        dry_run=False, out_dir=tmp_path, handover=tmp_path / "handover"
+    )
     assert "REVIEW_BOT_POST" not in env
     assert env["REVIEW_BOT_REPORT"] == str(tmp_path / "handover" / "report.md")
 
@@ -1821,7 +2318,9 @@ def test_parse_pr_spec_accepts_both_forms(sut, spec, repos, expected):
     assert sut.parse_pr_spec(spec, repos) == expected
 
 
-@pytest.mark.parametrize(("spec", "repos"), [("7", []), ("7", ["a/b", "c/d"]), ("os-autoinst/openQA#x", [])])
+@pytest.mark.parametrize(
+    ("spec", "repos"), [("7", []), ("7", ["a/b", "c/d"]), ("os-autoinst/openQA#x", [])]
+)
 def test_parse_pr_spec_refuses_an_ambiguous_or_broken_value(sut, spec, repos):
     with pytest.raises(ValueError, match="--pr"):
         sut.parse_pr_spec(spec, repos)
@@ -1838,7 +2337,13 @@ def test_facts_for_pr_reads_one_pull_request(sut, fake_subprocess):
         "headRefOid": "abc1234",
         "additions": 10,
         "deletions": 2,
-        "reviews": [{"author": {"login": "os-autoinst-review"}, "state": "APPROVED", "commit": {"oid": "abc1234"}}],
+        "reviews": [
+            {
+                "author": {"login": "os-autoinst-review"},
+                "state": "APPROVED",
+                "commit": {"oid": "abc1234"},
+            }
+        ],
         "commits": [{"committedDate": "2026-11-01T12:00:00Z"}],
     }
     fake_subprocess.on([sut.gh_as_bot(), "pr", "view"], stdout=json.dumps(view))
@@ -1851,19 +2356,37 @@ def test_facts_for_pr_reads_one_pull_request(sut, fake_subprocess):
 
 
 def test_facts_for_pr_reports_a_read_failure(sut, fake_subprocess):
-    fake_subprocess.on([sut.gh_as_bot(), "pr", "view"], stderr="not found", returncode=1)
-    with pytest.raises(RuntimeError, match="cannot read os-autoinst/openQA#7: not found"):
+    fake_subprocess.on(
+        [sut.gh_as_bot(), "pr", "view"], stderr="not found", returncode=1
+    )
+    with pytest.raises(
+        RuntimeError, match="cannot read os-autoinst/openQA#7: not found"
+    ):
         sut.facts_for_pr("os-autoinst/openQA", 7, "bot")
 
 
 def test_main_reviews_a_fixed_sample_without_the_census(sut, tmp_path, mocker, capsys):
     mocker.patch.object(sut, "bot_login", return_value="bot")
-    mocker.patch.object(sut, "fetch_census", side_effect=AssertionError("a sample needs no census"))
+    mocker.patch.object(
+        sut, "fetch_census", side_effect=AssertionError("a sample needs no census")
+    )
     mocker.patch.object(sut, "facts_for_pr", return_value=make_facts(sut, number=7))
-    mocker.patch.object(sut, "discover_checkouts", return_value={"os-autoinst/openQA": tmp_path})
+    mocker.patch.object(
+        sut, "discover_checkouts", return_value={"os-autoinst/openQA": tmp_path}
+    )
     mocker.patch.object(sut, "pr_state", return_value=make_state(sut))
-    run_review = mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
-    code = sut.main(["--pr", "os-autoinst/openQA#7", "--dry-run", "--log-dir", str(tmp_path / "logs")])
+    run_review = mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
+    code = sut.main(
+        [
+            "--pr",
+            "os-autoinst/openQA#7",
+            "--dry-run",
+            "--log-dir",
+            str(tmp_path / "logs"),
+        ]
+    )
     assert code == 0
     assert run_review.call_count == 1
     assert "1 sample PR(s), mode=dry-run" in capsys.readouterr().err
@@ -1900,51 +2423,98 @@ def test_main_runs_each_selected_pr(sut, tmp_path, mocker, capsys):
     mocker.patch.object(
         sut,
         "pr_state",
-        side_effect=[make_state(sut, reviewed_on_head=True), *[make_state(sut)] * sut.CONFIRM_ATTEMPTS],
+        side_effect=[
+            make_state(sut, reviewed_on_head=True),
+            *[make_state(sut)] * sut.CONFIRM_ATTEMPTS,
+        ],
     )
     run_review = mocker.patch.object(
         sut,
         "run_review",
-        side_effect=[make_outcome(sut, ok=True, log="/log/1"), make_outcome(sut, ok=False, log="/log/2")],
+        side_effect=[
+            make_outcome(sut, ok=True, log="/log/1"),
+            make_outcome(sut, ok=False, log="/log/2"),
+        ],
     )
-    code = sut.main(["--owner", "os-autoinst", "--limit", "2", "--log-dir", str(tmp_path / "logs")])
+    code = sut.main(
+        ["--owner", "os-autoinst", "--limit", "2", "--log-dir", str(tmp_path / "logs")]
+    )
     assert code == 1
     assert run_review.call_count == 2
     assert "done: 1 ok, 1 failed" in capsys.readouterr().err
 
 
-def test_main_counts_a_posted_review_after_a_timeout_as_ok(sut, tmp_path, mocker, capsys):
-    patch_cycle(sut, mocker, [make_facts(sut)], checkouts={"os-autoinst/openQA": tmp_path})
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=False, log="/log/1"))
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True))
-    code = sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+def test_main_counts_a_posted_review_after_a_timeout_as_ok(
+    sut, tmp_path, mocker, capsys
+):
+    patch_cycle(
+        sut, mocker, [make_facts(sut)], checkouts={"os-autoinst/openQA": tmp_path}
+    )
+    mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=False, log="/log/1")
+    )
+    mocker.patch.object(
+        sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True)
+    )
+    code = sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     assert code == 0
     assert "done: 1 ok, 0 failed" in capsys.readouterr().err
 
 
-def test_main_counts_a_skipped_session_as_ok_and_records_the_head(sut, tmp_path, mocker, capsys):
-    patch_cycle(sut, mocker, [make_facts(sut, head="abc123")], checkouts={"os-autoinst/openQA": tmp_path})
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True, log="/log/1"))
-    mocker.patch.object(sut, "head_runs", return_value=[{"name": "ci", "status": "completed", "conclusion": "success"}])
-    mocker.patch.object(sut, "pr_state", side_effect=AssertionError("a skip needs no API lookup"))
-    code = sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+def test_main_counts_a_skipped_session_as_ok_and_records_the_head(
+    sut, tmp_path, mocker, capsys
+):
+    patch_cycle(
+        sut,
+        mocker,
+        [make_facts(sut, head="abc123")],
+        checkouts={"os-autoinst/openQA": tmp_path},
+    )
+    mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, skipped=True, log="/log/1"),
+    )
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[{"name": "ci", "status": "completed", "conclusion": "success"}],
+    )
+    mocker.patch.object(
+        sut, "pr_state", side_effect=AssertionError("a skip needs no API lookup")
+    )
+    code = sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     assert code == 0
     assert "skip  os-autoinst/openQA#1" in capsys.readouterr().err
-    recorded = sut.load_skips(tmp_path / "cache" / "skipped.json")["os-autoinst/openQA#1"]
+    recorded = sut.load_skips(tmp_path / "cache" / "skipped.json")[
+        "os-autoinst/openQA#1"
+    ]
     assert sut.skip_record(recorded)[0] == "abc123"
 
 
 def test_main_marks_an_unposted_session_as_failed(sut, tmp_path, mocker, capsys):
-    patch_cycle(sut, mocker, [make_facts(sut)], checkouts={"os-autoinst/openQA": tmp_path})
+    patch_cycle(
+        sut, mocker, [make_facts(sut)], checkouts={"os-autoinst/openQA": tmp_path}
+    )
     mocker.patch.object(sut, "pause")
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
+    mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
     mocker.patch.object(sut, "pr_state", return_value=make_state(sut))
-    code = sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+    code = sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     assert code == 1
     assert "done: 0 ok, 1 failed" in capsys.readouterr().err
 
 
-def test_main_forces_comment_when_the_bot_already_requested_changes(sut, tmp_path, mocker):
+def test_main_forces_comment_when_the_bot_already_requested_changes(
+    sut, tmp_path, mocker
+):
     blocked = make_facts(
         sut,
         updated="2026-11-20T00:00:00Z",
@@ -1952,19 +2522,33 @@ def test_main_forces_comment_when_the_bot_already_requested_changes(sut, tmp_pat
         reviews=[("CHANGES_REQUESTED", "h1", "2026-11-15T00:00:00Z")],
     )
     patch_cycle(sut, mocker, [blocked], checkouts={"os-autoinst/openQA": tmp_path})
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True))
-    run_review = mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
-    sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+    mocker.patch.object(
+        sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True)
+    )
+    run_review = mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
+    sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     assert run_review.call_args.kwargs["comment_only"] is True
 
 
 def test_main_reviews_a_new_head_for_a_new_verdict(sut, tmp_path, mocker):
-    moved = make_facts(sut, reviews=[("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")])
+    moved = make_facts(
+        sut, reviews=[("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")]
+    )
     patch_cycle(sut, mocker, [moved], checkouts={"os-autoinst/openQA": tmp_path})
     mocker.patch.object(sut, "pause")
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, has_bot_block=True))
-    run_review = mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
-    sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+    mocker.patch.object(
+        sut, "pr_state", return_value=make_state(sut, has_bot_block=True)
+    )
+    run_review = mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
+    sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     assert run_review.call_args.kwargs["comment_only"] is False
 
 
@@ -1982,16 +2566,23 @@ def test_main_watch_runs_cycles_until_interrupted(sut, mocker):
 
 def test_main_watch_uses_a_fresh_log_dir_per_cycle(sut, tmp_path, mocker):
     seen = []
-    mocker.patch.object(sut, "run_cycle", side_effect=lambda args: seen.append(args.log_dir))
+    mocker.patch.object(
+        sut, "run_cycle", side_effect=lambda args: seen.append(args.log_dir)
+    )
     mocker.patch.object(sut, "pause", side_effect=[None, KeyboardInterrupt])
-    assert sut.main(["--owner", "os-autoinst", "--watch", "--log-dir", str(tmp_path)]) == 130
+    assert (
+        sut.main(["--owner", "os-autoinst", "--watch", "--log-dir", str(tmp_path)])
+        == 130
+    )
     assert len(seen) == 2
     assert seen[0] != seen[1]
     assert all(Path(path).parent == tmp_path for path in seen)
 
 
 def test_main_watch_survives_a_failed_cycle(sut, mocker, capsys):
-    run_cycle = mocker.patch.object(sut, "run_cycle", side_effect=[ValueError("bad payload"), 0])
+    run_cycle = mocker.patch.object(
+        sut, "run_cycle", side_effect=[ValueError("bad payload"), 0]
+    )
     mocker.patch.object(sut, "pause", side_effect=[None, KeyboardInterrupt])
     assert sut.main(["--owner", "os-autoinst", "--watch"]) == 130
     assert run_cycle.call_count == 2
@@ -2003,7 +2594,9 @@ def test_runner_env_grants_post_for_live_runs(sut, monkeypatch, tmp_path):
     assert sut.runner_env(dry_run=False, out_dir=tmp_path)["REVIEW_BOT_POST"] == "1"
 
 
-def test_runner_env_keeps_the_write_gate_closed_for_dry_runs(sut, monkeypatch, tmp_path):
+def test_runner_env_keeps_the_write_gate_closed_for_dry_runs(
+    sut, monkeypatch, tmp_path
+):
     monkeypatch.setenv("REVIEW_BOT_POST", "1")
     assert "REVIEW_BOT_POST" not in sut.runner_env(dry_run=True, out_dir=tmp_path)
 
@@ -2011,9 +2604,13 @@ def test_runner_env_keeps_the_write_gate_closed_for_dry_runs(sut, monkeypatch, t
 def test_run_review_passes_post_env_only_for_live_runs(sut, tmp_path, mocker):
     patch_checkout(mocker, sut)
     proc = fake_session(mocker, sut)
-    sut.run_review(make_candidate(sut), tmp_path, dry_run=True, log_dir=tmp_path, timeout=5)
+    sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=True, log_dir=tmp_path, timeout=5
+    )
     assert "REVIEW_BOT_POST" not in proc.call_args.kwargs["env"]
-    sut.run_review(make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+    sut.run_review(
+        make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
+    )
     assert proc.call_args.kwargs["env"]["REVIEW_BOT_POST"] == "1"
 
 
@@ -2022,14 +2619,24 @@ def test_select_owed_holds_the_reserves_back_from_a_flood_of_urgent_work(sut):
     quiet = [("APPROVED", "h1", "2026-11-01T00:00:00Z")]
     facts = [make_facts(sut, number=n, reviews=moved) for n in range(1, 7)]
     facts.extend(
-        make_facts(sut, number=n, updated="2026-11-20T00:00:00Z", human="2026-11-20T00:00:00Z", reviews=quiet)
+        make_facts(
+            sut,
+            number=n,
+            updated="2026-11-20T00:00:00Z",
+            human="2026-11-20T00:00:00Z",
+            reviews=quiet,
+        )
         for n in range(10, 18)
     )
-    facts.extend((
-        make_facts(sut, number=30, created="2026-11-10T00:00:00Z"),
-        make_facts(sut, number=40, created="2026-08-19T00:00:00Z"),
-    ))
-    candidates, owed = sut.owed_work(facts, "os-autoinst-review", skips={}, cutoff=CUTOFF)
+    facts.extend(
+        (
+            make_facts(sut, number=30, created="2026-11-10T00:00:00Z"),
+            make_facts(sut, number=40, created="2026-08-19T00:00:00Z"),
+        )
+    )
+    candidates, owed = sut.owed_work(
+        facts, "os-autoinst-review", skips={}, cutoff=CUTOFF
+    )
     selected = [cand.number for cand in sut.select_owed(candidates, owed, 12)]
     assert len(selected) == 12
     assert selected[-2:] == [30, 40]
@@ -2051,7 +2658,10 @@ def test_breaches_names_the_classes_that_miss_a_target(sut):
         wait_row(sut, 600.0, class_name="C2"),
         wait_row(sut, 30.0, class_name="C4"),
     ]
-    assert sut.breaches(waits) == ["C1 max wait 2h exceeds 1h", "C4 serves 1.0 per cycle, target 2"]
+    assert sut.breaches(waits) == [
+        "C1 max wait 2h exceeds 1h",
+        "C4 serves 1.0 per cycle, target 2",
+    ]
 
 
 def test_breaches_holds_when_every_class_meets_its_target(sut):
@@ -2059,7 +2669,10 @@ def test_breaches_holds_when_every_class_meets_its_target(sut):
         wait_row(sut, 3600.0),
         wait_row(sut, 14400.0, class_name="C2"),
         wait_row(sut, 86400.0, class_name="C3"),
-        *(wait_row(sut, 60.0, class_name="C4", cycle=f"cycle-{index % 2}") for index in range(4)),
+        *(
+            wait_row(sut, 60.0, class_name="C4", cycle=f"cycle-{index % 2}")
+            for index in range(4)
+        ),
     ]
     assert sut.breaches(waits) == []
 
@@ -2070,7 +2683,11 @@ def test_breaches_refuses_to_pass_an_empty_sample(sut):
 
 def write_wait_ledger(path: Path, *rows: str):
     path.parent.mkdir(parents=True, exist_ok=True)
-    ledger = "# v2 stamp,repo,number,cycle,class,owed_since,wait_seconds\n" + "\n".join(rows) + "\n"
+    ledger = (
+        "# v2 stamp,repo,number,cycle,class,owed_since,wait_seconds\n"
+        + "\n".join(rows)
+        + "\n"
+    )
     path.write_text(ledger, encoding="utf-8")
 
 
@@ -2104,10 +2721,18 @@ def test_main_latency_report_rejects_a_watch_run(sut, capsys):
 
 
 def test_main_reports_the_latency_after_a_cycle(sut, tmp_path, mocker, capsys):
-    patch_cycle(sut, mocker, [make_facts(sut)], checkouts={"os-autoinst/openQA": tmp_path})
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True))
-    sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+    patch_cycle(
+        sut, mocker, [make_facts(sut)], checkouts={"os-autoinst/openQA": tmp_path}
+    )
+    mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
+    mocker.patch.object(
+        sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True)
+    )
+    sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     err = capsys.readouterr().err
     assert "waits 7d: C1 none" in err
     assert "C3 max" in err
@@ -2136,18 +2761,32 @@ def test_bot_login_falls_back_when_gh_fails(sut, fake_subprocess):
 
 
 def test_census_skips_empty_nodes(sut, mocker):
-    page = {"pageInfo": {"hasNextPage": False, "endCursor": ""}, "nodes": [None, census_node()]}
+    page = {
+        "pageInfo": {"hasNextPage": False, "endCursor": ""},
+        "nodes": [None, census_node()],
+    }
     mocker.patch.object(
-        sut, "run", return_value=MagicMock(returncode=0, stderr="", stdout=json.dumps({"data": {"search": page}}))
+        sut,
+        "run",
+        return_value=MagicMock(
+            returncode=0, stderr="", stdout=json.dumps({"data": {"search": page}})
+        ),
     )
 
-    assert [facts.number for facts in sut.fetch_census(["os-autoinst"], [], "os-autoinst-review")] == [7779]
+    assert [
+        facts.number
+        for facts in sut.fetch_census(["os-autoinst"], [], "os-autoinst-review")
+    ] == [7779]
 
 
 def test_pr_state_raises_when_the_head_cannot_be_read(sut, mocker):
-    mocker.patch.object(sut, "run", return_value=MagicMock(returncode=1, stderr="no such PR", stdout=""))
+    mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=1, stderr="no such PR", stdout="")
+    )
 
-    with pytest.raises(RuntimeError, match=r"cannot read head of os-autoinst/openQA#1: no such PR"):
+    with pytest.raises(
+        RuntimeError, match=r"cannot read head of os-autoinst/openQA#1: no such PR"
+    ):
         sut.pr_state(make_candidate(sut), "bot")
 
 
@@ -2159,7 +2798,9 @@ def test_parse_wait_returns_none_for_unparsable_rows(sut, line):
 def test_cache_dir_honours_the_cache_flag(load_script, tmp_path):
     real = load_script("review-bot-batch")
 
-    assert real.cache_dir(argparse.Namespace(cache=str(tmp_path / "x"))) == tmp_path / "x"
+    assert (
+        real.cache_dir(argparse.Namespace(cache=str(tmp_path / "x"))) == tmp_path / "x"
+    )
     assert real.cache_dir(argparse.Namespace(cache=None)) == real.DEFAULT_CACHE
 
 
@@ -2173,7 +2814,9 @@ def test_discover_checkouts_maps_the_origin_repository(sut, tmp_path, fake_subpr
     (checkout / "config").write_text('[remote "origin"]\n')
     fake_subprocess.on(["git"], stdout="git@github.com:os-autoinst/openQA.git\n")
 
-    assert sut.discover_checkouts([tmp_path / "root"]) == {"os-autoinst/openQA": tmp_path / "root" / "openQA"}
+    assert sut.discover_checkouts([tmp_path / "root"]) == {
+        "os-autoinst/openQA": tmp_path / "root" / "openQA"
+    }
 
 
 def test_ensure_checkout_requires_clone_permission(sut, tmp_path):
@@ -2184,7 +2827,9 @@ def test_ensure_checkout_requires_clone_permission(sut, tmp_path):
 def test_ensure_checkout_reports_a_failed_clone(sut, tmp_path, fake_subprocess):
     fake_subprocess.on(["git", "clone"], stderr="repository not found", returncode=128)
 
-    with pytest.raises(RuntimeError, match="cannot clone os-autoinst/openQA: repository not found"):
+    with pytest.raises(
+        RuntimeError, match="cannot clone os-autoinst/openQA: repository not found"
+    ):
         sut.ensure_checkout("os-autoinst/openQA", {}, tmp_path, allow_clone=True)
 
 
@@ -2193,11 +2838,16 @@ def test_confirm_posted_is_false_when_the_state_cannot_be_read(sut, mocker):
     mocker.patch.object(sut, "pr_state", side_effect=RuntimeError("502"))
     outcome = make_outcome(sut, ok=True)
 
-    assert sut.confirm_posted(make_candidate(sut), "bot", outcome, dry_run=False) == (False, "502")
+    assert sut.confirm_posted(make_candidate(sut), "bot", outcome, dry_run=False) == (
+        False,
+        "502",
+    )
 
 
 def test_infer_owner_reads_the_origin(sut, fake_subprocess):
-    fake_subprocess.on(["git", "remote", "get-url"], stdout="git@github.com:os-autoinst/openQA.git\n")
+    fake_subprocess.on(
+        ["git", "remote", "get-url"], stdout="git@github.com:os-autoinst/openQA.git\n"
+    )
 
     assert sut.infer_owner() == "os-autoinst"
 
@@ -2243,7 +2893,9 @@ def test_review_candidate_reports_a_dispatch_failure(sut, tmp_path, mocker, caps
 
 def test_review_candidate_does_not_write_the_ledger_in_a_dry_run(sut, tmp_path, mocker):
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
+    mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
     mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
     record_wait = mocker.patch.object(sut, "record_wait")
 
@@ -2262,16 +2914,25 @@ def test_review_candidate_does_not_write_the_ledger_in_a_dry_run(sut, tmp_path, 
     record_wait.assert_not_called()
 
 
-def test_review_candidate_reports_a_changed_workspace_without_confirming(sut, tmp_path, mocker, capsys):
+def test_review_candidate_reports_a_changed_workspace_without_confirming(
+    sut, tmp_path, mocker, capsys
+):
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
     mocker.patch.object(
         sut,
         "run_review",
         return_value=sut.ReviewOutcome(
-            ok=False, skipped=False, log=tmp_path / "1.log", reason="workspace changed: dirty planted.py"
+            ok=False,
+            skipped=False,
+            log=tmp_path / "1.log",
+            reason="workspace changed: dirty planted.py",
         ),
     )
-    mocker.patch.object(sut, "confirm_posted", side_effect=AssertionError("no API lookup after a changed workspace"))
+    mocker.patch.object(
+        sut,
+        "confirm_posted",
+        side_effect=AssertionError("no API lookup after a changed workspace"),
+    )
 
     ok = sut.review_candidate(
         make_candidate(sut),
@@ -2300,10 +2961,14 @@ def test_pause_sleeps(sut, mocker):
     clock.sleep.assert_called_once_with(2.5)
 
 
-def test_review_candidate_reports_why_the_confirmation_failed(sut, tmp_path, mocker, capsys):
+def test_review_candidate_reports_why_the_confirmation_failed(
+    sut, tmp_path, mocker, capsys
+):
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
     mocker.patch.object(sut, "pause")
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1"))
+    mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
+    )
     mocker.patch.object(sut, "pr_state", return_value=make_state(sut, head="abc123"))
 
     sut.review_candidate(
@@ -2326,12 +2991,18 @@ def test_review_candidate_reports_why_the_confirmation_failed(sut, tmp_path, moc
 def test_runner_env_keeps_the_report_next_to_the_log(sut, monkeypatch, tmp_path):
     monkeypatch.delenv("REVIEW_BOT_REPORT", raising=False)
     report = tmp_path / "os-autoinst-openQA-1.report.md"
-    assert sut.runner_env(dry_run=False, out_dir=tmp_path, report=report)["REVIEW_BOT_REPORT"] == str(report)
+    assert sut.runner_env(dry_run=False, out_dir=tmp_path, report=report)[
+        "REVIEW_BOT_REPORT"
+    ] == str(report)
 
 
 def test_runner_env_leaves_the_report_path_out_of_dry_runs(sut, monkeypatch, tmp_path):
     monkeypatch.setenv("REVIEW_BOT_REPORT", "/tmp/from-the-outer-shell.report.md")
-    env = sut.runner_env(dry_run=True, out_dir=tmp_path, report=tmp_path / "os-autoinst-openQA-1.report.md")
+    env = sut.runner_env(
+        dry_run=True,
+        out_dir=tmp_path,
+        report=tmp_path / "os-autoinst-openQA-1.report.md",
+    )
     assert "REVIEW_BOT_REPORT" not in env
 
 
@@ -2374,24 +3045,40 @@ def test_run_review_points_the_report_at_the_log_dir(sut, tmp_path, mocker):
     proc = fake_session(mocker, sut)
     cand = make_candidate(sut)
     sut.run_review(cand, tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
-    assert proc.call_args.kwargs["env"]["REVIEW_BOT_REPORT"] == str(tmp_path / f"{cand.slug}.report.md")
+    assert proc.call_args.kwargs["env"]["REVIEW_BOT_REPORT"] == str(
+        tmp_path / f"{cand.slug}.report.md"
+    )
 
 
 def test_checks_pending_treats_an_unapproved_ci_run_as_pending(sut):
     runs = [
         {"name": "ci", "status": "completed", "conclusion": "action_required"},
-        {"name": ".github/workflows/checklist.yml", "status": "completed", "conclusion": "success"},
+        {
+            "name": ".github/workflows/checklist.yml",
+            "status": "completed",
+            "conclusion": "success",
+        },
     ]
 
     assert sut.checks_pending(runs) is True
 
 
 def test_checks_pending_treats_a_running_ci_run_as_pending(sut):
-    assert sut.checks_pending([{"name": "ci", "status": "in_progress", "conclusion": None}]) is True
+    assert (
+        sut.checks_pending(
+            [{"name": "ci", "status": "in_progress", "conclusion": None}]
+        )
+        is True
+    )
 
 
 def test_checks_pending_treats_a_missing_ci_run_as_pending(sut):
-    assert sut.checks_pending([{"name": "Checklist job", "status": "completed", "conclusion": "success"}]) is True
+    assert (
+        sut.checks_pending(
+            [{"name": "Checklist job", "status": "completed", "conclusion": "success"}]
+        )
+        is True
+    )
 
 
 def test_checks_pending_is_false_once_ci_finished(sut):
@@ -2402,9 +3089,13 @@ def test_checks_pending_is_false_once_ci_finished(sut):
 
 def test_head_runs_reads_the_runs_of_one_head(sut, mocker):
     payload = '{"workflow_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}'
-    run = mocker.patch.object(sut, "run", return_value=MagicMock(returncode=0, stdout=payload))
+    run = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stdout=payload)
+    )
 
-    assert sut.head_runs("o/r", "abc") == [{"name": "ci", "status": "completed", "conclusion": "success"}]
+    assert sut.head_runs("o/r", "abc") == [
+        {"name": "ci", "status": "completed", "conclusion": "success"}
+    ]
     assert "head_sha=abc" in run.call_args.args[0][-1]
 
 
@@ -2414,13 +3105,21 @@ def test_head_runs_treats_a_failed_read_as_no_runs(sut, mocker):
     assert sut.head_runs("o/r", "abc") == []
 
 
-def test_review_candidate_defers_a_skip_while_ci_waits_for_approval(sut, mocker, tmp_path):
+def test_review_candidate_defers_a_skip_while_ci_waits_for_approval(
+    sut, mocker, tmp_path
+):
     cand = make_candidate(sut, number=744, repo="openSUSE/qem-bot")
     skips: dict[str, str] = {}
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True))
     mocker.patch.object(
-        sut, "head_runs", return_value=[{"name": "ci", "status": "completed", "conclusion": "action_required"}]
+        sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True)
+    )
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[
+            {"name": "ci", "status": "completed", "conclusion": "action_required"}
+        ],
     )
     mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
     args = argparse.Namespace(
@@ -2457,8 +3156,14 @@ def test_review_candidate_records_a_skip_once_ci_finished(sut, mocker, tmp_path)
     cand = make_candidate(sut, number=744, repo="openSUSE/qem-bot")
     skips: dict[str, str] = {}
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True))
-    mocker.patch.object(sut, "head_runs", return_value=[{"name": "ci", "status": "completed", "conclusion": "success"}])
+    mocker.patch.object(
+        sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True)
+    )
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[{"name": "ci", "status": "completed", "conclusion": "success"}],
+    )
     mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
     args = argparse.Namespace(
         runner="pi",
@@ -2511,7 +3216,9 @@ def test_deferral_active_releases_a_new_head_at_once(sut):
 
 
 def test_deferral_active_is_false_without_a_record(sut):
-    assert sut.deferral_active(None, "abc", now=datetime.now(UTC), cooldown=1800) is False
+    assert (
+        sut.deferral_active(None, "abc", now=datetime.now(UTC), cooldown=1800) is False
+    )
 
 
 def test_deferral_ledger_round_trip_and_malformed_cache(sut, tmp_path):
@@ -2521,7 +3228,9 @@ def test_deferral_ledger_round_trip_and_malformed_cache(sut, tmp_path):
 
     assert sut.load_deferrals(path) == deferrals
 
-    path.write_text('{"o/r#7": {"head": "abc", "at": "2026-11-30T11:00:00Z"}}', encoding="utf-8")
+    path.write_text(
+        '{"o/r#7": {"head": "abc", "at": "2026-11-30T11:00:00Z"}}', encoding="utf-8"
+    )
     assert sut.load_deferrals(path)["o/r#7"]["count"] == 1
 
     path.write_text('{"o/r#7": "not a row", "o/r#8": {"head": 1}}', encoding="utf-8")
@@ -2545,7 +3254,11 @@ def test_record_deferral_counts_repeats_of_one_head(sut, tmp_path, mocker):
     assert deferrals["o/r#744"]["count"] == 2
 
     sut.record_deferral(path, candidate, make_state(sut, head="def"), deferrals)
-    assert deferrals["o/r#744"] == {"head": "def", "at": "2026-11-30T11:00:00Z", "count": 1}
+    assert deferrals["o/r#744"] == {
+        "head": "def",
+        "at": "2026-11-30T11:00:00Z",
+        "count": 1,
+    }
 
 
 def test_ledger_rows_without_an_outcome_count_as_attempts_only(sut, tmp_path):
@@ -2555,28 +3268,52 @@ def test_ledger_rows_without_an_outcome_count_as_attempts_only(sut, tmp_path):
 
 
 def test_main_stops_at_the_attempt_ceiling(sut, tmp_path, mocker, cache, capsys):
-    write_ledger(sut, cache, [ledger_row(sut, number=n, outcome="defer") for n in range(sut.QUOTA_ATTEMPTS_GLOBAL)])
+    write_ledger(
+        sut,
+        cache,
+        [
+            ledger_row(sut, number=n, outcome="defer")
+            for n in range(sut.QUOTA_ATTEMPTS_GLOBAL)
+        ],
+    )
     run_review = review_one(sut, mocker, tmp_path, make_facts(sut, number=1))
     err = capsys.readouterr().err
     assert run_review.call_count == 0
-    assert f"stop  attempt ceiling {sut.QUOTA_ATTEMPTS_GLOBAL} sessions in 24h reached" in err
+    assert (
+        f"stop  attempt ceiling {sut.QUOTA_ATTEMPTS_GLOBAL} sessions in 24h reached"
+        in err
+    )
 
 
-def test_a_head_is_parked_after_repeated_deferrals(sut, tmp_path, mocker, cache, capsys):
+def test_a_head_is_parked_after_repeated_deferrals(
+    sut, tmp_path, mocker, cache, capsys
+):
     facts = make_facts(sut, number=1)
     write_ledger(sut, cache, [])
     sut.save_deferrals(
         cache / sut.DEFER_LEDGER,
-        {"os-autoinst/openQA#1": {"head": facts.state.head, "at": sut.stamp_hours_ago(2), "count": 2}},
+        {
+            "os-autoinst/openQA#1": {
+                "head": facts.state.head,
+                "at": sut.stamp_hours_ago(2),
+                "count": 2,
+            }
+        },
     )
     patch_cycle(sut, mocker, [facts], checkouts={"os-autoinst/openQA": tmp_path})
     mocker.patch.object(sut, "pause")
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, head=facts.state.head))
+    mocker.patch.object(
+        sut, "pr_state", return_value=make_state(sut, head=facts.state.head)
+    )
     mocker.patch.object(sut, "checks_pending", return_value=True)
     run_review = mocker.patch.object(
-        sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True, log="/log/1")
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, skipped=True, log="/log/1"),
     )
-    sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+    sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     err = capsys.readouterr().err
     assert run_review.call_count == 1
     assert "skip  os-autoinst/openQA#1" in err
@@ -2584,27 +3321,42 @@ def test_a_head_is_parked_after_repeated_deferrals(sut, tmp_path, mocker, cache,
     assert sut.load_skips(cache / sut.SKIP_LEDGER)
 
 
-def test_a_deferral_from_an_old_head_does_not_park_a_new_head(sut, tmp_path, mocker, cache, capsys):
+def test_a_deferral_from_an_old_head_does_not_park_a_new_head(
+    sut, tmp_path, mocker, cache, capsys
+):
     facts = make_facts(sut, number=1, head="new_head")
     write_ledger(sut, cache, [])
     sut.save_deferrals(
         cache / sut.DEFER_LEDGER,
-        {"os-autoinst/openQA#1": {"head": "old_head", "at": sut.stamp_hours_ago(2), "count": 2}},
+        {
+            "os-autoinst/openQA#1": {
+                "head": "old_head",
+                "at": sut.stamp_hours_ago(2),
+                "count": 2,
+            }
+        },
     )
     patch_cycle(sut, mocker, [facts], checkouts={"os-autoinst/openQA": tmp_path})
     mocker.patch.object(sut, "pause")
     mocker.patch.object(sut, "pr_state", return_value=make_state(sut, head="new_head"))
     mocker.patch.object(sut, "checks_pending", return_value=True)
     run_review = mocker.patch.object(
-        sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True, log="/log/1")
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, skipped=True, log="/log/1"),
     )
-    sut.main(["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")])
+    sut.main(
+        ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
+    )
     err = capsys.readouterr().err
     assert run_review.call_count == 1
     assert "defer  os-autoinst/openQA#1" in err
     assert "parked after 3 deferrals" not in err
     assert not sut.load_skips(cache / sut.SKIP_LEDGER)
-    assert sut.load_deferrals(cache / sut.DEFER_LEDGER)["os-autoinst/openQA#1"]["head"] == "new_head"
+    assert (
+        sut.load_deferrals(cache / sut.DEFER_LEDGER)["os-autoinst/openQA#1"]["head"]
+        == "new_head"
+    )
 
 
 def test_record_deferral_keys_the_head_and_stamps_it(sut, tmp_path, mocker):
@@ -2612,9 +3364,16 @@ def test_record_deferral_keys_the_head_and_stamps_it(sut, tmp_path, mocker):
     path = tmp_path / "deferred.json"
     deferrals: dict[str, dict[str, str]] = {}
 
-    sut.record_deferral(path, make_candidate(sut, number=744, repo="o/r"), make_state(sut, head="abc"), deferrals)
+    sut.record_deferral(
+        path,
+        make_candidate(sut, number=744, repo="o/r"),
+        make_state(sut, head="abc"),
+        deferrals,
+    )
 
-    assert deferrals == {"o/r#744": {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 1}}
+    assert deferrals == {
+        "o/r#744": {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 1}
+    }
     assert sut.load_deferrals(path) == deferrals
 
 
@@ -2623,7 +3382,9 @@ def test_owed_work_holds_a_deferred_head_during_its_cooldown(sut):
     deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T11:50:00Z"}}
     now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
-    candidates, owed = sut.owed_work([facts], "bot", skips={}, cutoff="2026-01-01", deferrals=deferrals, now=now)
+    candidates, owed = sut.owed_work(
+        [facts], "bot", skips={}, cutoff="2026-01-01", deferrals=deferrals, now=now
+    )
 
     assert candidates == []
     assert owed == {}
@@ -2634,7 +3395,9 @@ def test_owed_work_reviews_a_deferred_head_after_the_cooldown(sut):
     deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T10:00:00Z"}}
     now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
-    candidates, _owed = sut.owed_work([facts], "bot", skips={}, cutoff="2026-01-01", deferrals=deferrals, now=now)
+    candidates, _owed = sut.owed_work(
+        [facts], "bot", skips={}, cutoff="2026-01-01", deferrals=deferrals, now=now
+    )
 
     assert [cand.number for cand in candidates] == [3]
 
@@ -2645,7 +3408,13 @@ def test_owed_work_recheck_ignores_a_deferral(sut):
     now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
     candidates, _owed = sut.owed_work(
-        [facts], "bot", skips={}, cutoff="2026-01-01", recheck=True, deferrals=deferrals, now=now
+        [facts],
+        "bot",
+        skips={},
+        cutoff="2026-01-01",
+        recheck=True,
+        deferrals=deferrals,
+        now=now,
     )
 
     assert [cand.number for cand in candidates] == [3]
@@ -2655,9 +3424,15 @@ def test_review_candidate_records_a_deferral_while_ci_waits(sut, mocker, tmp_pat
     cand = make_candidate(sut, number=744, repo="openSUSE/qem-bot")
     deferrals: dict[str, dict[str, str]] = {}
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
-    mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True))
     mocker.patch.object(
-        sut, "head_runs", return_value=[{"name": "ci", "status": "completed", "conclusion": "action_required"}]
+        sut, "run_review", return_value=make_outcome(sut, ok=True, skipped=True)
+    )
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[
+            {"name": "ci", "status": "completed", "conclusion": "action_required"}
+        ],
     )
     mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
     args = argparse.Namespace(
@@ -2702,11 +3477,18 @@ def test_review_candidate_records_a_deferral_while_ci_waits(sut, mocker, tmp_pat
         ("FIRST_TIME_CONTRIBUTOR", "APPROVE", "os-autoinst/openQA", False),
     ],
 )
-def test_may_approve_run_needs_all_four_conditions(sut, association, verdict, repo, expected):
+def test_may_approve_run_needs_all_four_conditions(
+    sut, association, verdict, repo, expected
+):
     facts = make_facts(sut, repo=repo, number=744)
     facts = sut.PrFacts(**{**facts.__dict__, "author_association": association})
 
-    assert sut.may_approve_run(facts, verdict=verdict, repos=frozenset({"openSUSE/qem-bot"})) is expected
+    assert (
+        sut.may_approve_run(
+            facts, verdict=verdict, repos=frozenset({"openSUSE/qem-bot"})
+        )
+        is expected
+    )
 
 
 def test_facts_from_node_reads_the_author_association(sut):
@@ -2720,12 +3502,19 @@ def test_facts_from_node_reads_the_author_association(sut):
         "reviews": {"nodes": []},
     }
 
-    assert sut.facts_from_node(node, "bot").author_association == "FIRST_TIME_CONTRIBUTOR"
+    assert (
+        sut.facts_from_node(node, "bot").author_association == "FIRST_TIME_CONTRIBUTOR"
+    )
 
 
 def test_held_run_ids_lists_only_runs_waiting_for_approval(sut, mocker):
     runs = [
-        {"id": 11, "name": "ci", "status": "completed", "conclusion": "action_required"},
+        {
+            "id": 11,
+            "name": "ci",
+            "status": "completed",
+            "conclusion": "action_required",
+        },
         {"id": 12, "name": "ci", "status": "completed", "conclusion": "success"},
         {"id": 13, "name": "checklist", "status": "completed", "conclusion": "success"},
     ]
@@ -2735,29 +3524,47 @@ def test_held_run_ids_lists_only_runs_waiting_for_approval(sut, mocker):
 
 
 def test_approve_held_runs_calls_the_approve_endpoint_for_each_held_run(sut, mocker):
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "FIRST_TIME_CONTRIBUTOR",
-        "head": "abc",
-    })
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "FIRST_TIME_CONTRIBUTOR",
+            "head": "abc",
+        }
+    )
     mocker.patch.object(sut, "held_run_ids", return_value=[11, 12])
-    run = mocker.patch.object(sut, "run", return_value=MagicMock(returncode=0, stderr=""))
+    run = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stderr="")
+    )
 
     released = sut.approve_held_runs(facts, verdict="APPROVE", dry_run=False)
 
     assert released == [11, 12]
     calls = [call.args[0] for call in run.call_args_list]
     assert calls == [
-        [sut.gh_as_bot(), "api", "repos/openSUSE/qem-bot/actions/runs/11/approve", "-X", "POST"],
-        [sut.gh_as_bot(), "api", "repos/openSUSE/qem-bot/actions/runs/12/approve", "-X", "POST"],
+        [
+            sut.gh_as_bot(),
+            "api",
+            "repos/openSUSE/qem-bot/actions/runs/11/approve",
+            "-X",
+            "POST",
+        ],
+        [
+            sut.gh_as_bot(),
+            "api",
+            "repos/openSUSE/qem-bot/actions/runs/12/approve",
+            "-X",
+            "POST",
+        ],
     ]
 
 
 def test_approve_held_runs_does_nothing_in_a_dry_run(sut, mocker):
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "FIRST_TIME_CONTRIBUTOR",
-    })
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "FIRST_TIME_CONTRIBUTOR",
+        }
+    )
     run = mocker.patch.object(sut, "run")
 
     assert sut.approve_held_runs(facts, verdict="APPROVE", dry_run=True) == []
@@ -2765,25 +3572,36 @@ def test_approve_held_runs_does_nothing_in_a_dry_run(sut, mocker):
 
 
 def test_approve_held_runs_does_nothing_for_an_unqualified_pr(sut, mocker):
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "MEMBER",
-    })
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "MEMBER",
+        }
+    )
     run = mocker.patch.object(sut, "run")
 
     assert sut.approve_held_runs(facts, verdict="APPROVE", dry_run=False) == []
     run.assert_not_called()
 
 
-def test_approve_held_runs_reports_a_refused_approval_and_keeps_going(sut, mocker, capsys):
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "CONTRIBUTOR",
-        "head": "abc",
-    })
+def test_approve_held_runs_reports_a_refused_approval_and_keeps_going(
+    sut, mocker, capsys
+):
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "CONTRIBUTOR",
+            "head": "abc",
+        }
+    )
     mocker.patch.object(sut, "held_run_ids", return_value=[11, 12])
     run = mocker.patch.object(
-        sut, "run", side_effect=[MagicMock(returncode=1, stderr="403"), MagicMock(returncode=0, stderr="")]
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(returncode=1, stderr="403"),
+            MagicMock(returncode=0, stderr=""),
+        ],
     )
 
     assert sut.approve_held_runs(facts, verdict="APPROVE", dry_run=False) == [12]
@@ -2791,16 +3609,25 @@ def test_approve_held_runs_reports_a_refused_approval_and_keeps_going(sut, mocke
     assert run.call_count == 2
 
 
-def test_approve_after_post_releases_nothing_when_the_handover_is_unreadable(sut, mocker, tmp_path):
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "FIRST_TIME_CONTRIBUTOR",
-    })
+def test_approve_after_post_releases_nothing_when_the_handover_is_unreadable(
+    sut, mocker, tmp_path
+):
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "FIRST_TIME_CONTRIBUTOR",
+        }
+    )
     mocker.patch.object(sut, "read_handover", side_effect=RuntimeError("no handover"))
     approve = mocker.patch.object(sut, "approve_held_runs")
 
     assert (
-        sut.approve_after_post(make_candidate(sut, repo="openSUSE/qem-bot", number=744), facts, tmp_path, dry_run=False)
+        sut.approve_after_post(
+            make_candidate(sut, repo="openSUSE/qem-bot", number=744),
+            facts,
+            tmp_path,
+            dry_run=False,
+        )
         == []
     )
     approve.assert_not_called()
@@ -2809,17 +3636,28 @@ def test_approve_after_post_releases_nothing_when_the_handover_is_unreadable(sut
 def test_workflow_write_verbs_reach_only_the_approve_endpoint(sut):
     """Every workflow write endpoint the batch can build is the approve call; a re-run or a dispatch is never built."""
     source = pathlib.Path(sut.__file__).read_text(encoding="utf-8")
-    for forbidden in ("/rerun", "/rerun-failed-jobs", "/cancel", "/dispatches", "/enable", "/disable"):
+    for forbidden in (
+        "/rerun",
+        "/rerun-failed-jobs",
+        "/cancel",
+        "/dispatches",
+        "/enable",
+        "/disable",
+    ):
         assert forbidden not in source, forbidden
     assert source.count("/actions/runs/{run_id}/approve") == 1
 
 
-def test_review_candidate_reports_an_approved_run_after_a_confirmed_post(sut, mocker, tmp_path, capsys):
+def test_review_candidate_reports_an_approved_run_after_a_confirmed_post(
+    sut, mocker, tmp_path, capsys
+):
     cand = make_candidate(sut, number=744, repo="openSUSE/qem-bot")
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "FIRST_TIME_CONTRIBUTOR",
-    })
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "FIRST_TIME_CONTRIBUTOR",
+        }
+    )
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
     mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True))
     mocker.patch.object(sut, "post_from_host", return_value=True)
@@ -2857,24 +3695,37 @@ def test_review_candidate_reports_an_approved_run_after_a_confirmed_post(sut, mo
     assert "approved  openSUSE/qem-bot#744  runs=11" in capsys.readouterr().err
 
 
-def test_approve_after_post_releases_nothing_when_the_handover_is_unreadable_on_disk(sut, tmp_path):
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "FIRST_TIME_CONTRIBUTOR",
-    })
+def test_approve_after_post_releases_nothing_when_the_handover_is_unreadable_on_disk(
+    sut, tmp_path
+):
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "FIRST_TIME_CONTRIBUTOR",
+        }
+    )
 
     assert (
-        sut.approve_after_post(make_candidate(sut, repo="openSUSE/qem-bot", number=744), facts, tmp_path, dry_run=False)
+        sut.approve_after_post(
+            make_candidate(sut, repo="openSUSE/qem-bot", number=744),
+            facts,
+            tmp_path,
+            dry_run=False,
+        )
         == []
     )
 
 
-def test_review_candidate_stays_quiet_when_a_post_releases_no_run(sut, mocker, tmp_path, capsys):
+def test_review_candidate_stays_quiet_when_a_post_releases_no_run(
+    sut, mocker, tmp_path, capsys
+):
     cand = make_candidate(sut, number=744, repo="openSUSE/qem-bot")
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "MEMBER",
-    })
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "MEMBER",
+        }
+    )
     mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
     mocker.patch.object(sut, "run_review", return_value=make_outcome(sut, ok=True))
     mocker.patch.object(sut, "post_from_host", return_value=True)
@@ -2910,12 +3761,16 @@ def test_review_candidate_stays_quiet_when_a_post_releases_no_run(sut, mocker, t
     assert "approved" not in capsys.readouterr().err
 
 
-def test_approve_after_post_reads_the_verdict_and_releases_the_runs(sut, mocker, tmp_path):
+def test_approve_after_post_reads_the_verdict_and_releases_the_runs(
+    sut, mocker, tmp_path
+):
     cand = make_candidate(sut, number=744, repo="openSUSE/qem-bot")
-    facts = sut.PrFacts(**{
-        **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
-        "author_association": "FIRST_TIME_CONTRIBUTOR",
-    })
+    facts = sut.PrFacts(
+        **{
+            **make_facts(sut, repo="openSUSE/qem-bot", number=744).__dict__,
+            "author_association": "FIRST_TIME_CONTRIBUTOR",
+        }
+    )
     mocker.patch.object(sut, "read_handover", return_value=MagicMock(event="APPROVE"))
     approve = mocker.patch.object(sut, "approve_held_runs", return_value=[11])
 
