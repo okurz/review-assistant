@@ -751,6 +751,12 @@ def main():
         choices=("COMMENT", "APPROVE", "REQUEST_CHANGES"),
         help="the verdict the run intends to post",
     )
+    ap.add_argument(
+        "--bot-verdict",
+        default="none",
+        choices=("none", "approve", "block"),
+        help="the bot's own latest decisive review on this head",
+    )
     ap.add_argument("--scan-injection", action="store_true")
     ap.add_argument("--report", default="")
     ap.add_argument("--threads", default="")
@@ -963,6 +969,11 @@ def main():
         )
     edits, edit_errors = accepted_edits(threads, replies, bot) if bot else ([], [])
     errors.extend(edit_errors)
+    if args.bot_verdict == "block" and args.event == "REQUEST_CHANGES":
+        errors.append(
+            f"the bot already requests changes on {args.head[:8] or 'this head'}: post APPROVE when "
+            "the point is resolved or withdrawn, or COMMENT when a finding still blocks"
+        )
 
     body = compose_body(text, one_liner, report, open_points)
     if injection and args.event == "COMMENT":

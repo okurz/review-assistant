@@ -87,6 +87,7 @@ class Gate:
         bot=BOT,
         gh_json=None,
         event="COMMENT",
+        bot_verdict="none",
         scan=False,
         run=None,
         json_output=True,
@@ -114,6 +115,8 @@ class Gate:
             "--event",
             event,
         ]
+        if bot_verdict != "none":
+            argv += ["--bot-verdict", bot_verdict]
         if json_output:
             argv.append("--json")
         if scan:
@@ -1147,5 +1150,30 @@ def test_allows_prose_about_code_threads(gate):
     code, out = gate(
         draft="The thread pool is never joined, so every shutdown leaks a worker.\n"
     )
+
+    assert code == 0, out["errors"]
+
+
+def test_refuses_a_second_block_on_a_head_the_bot_already_blocks(gate):
+    code, out = gate(event="REQUEST_CHANGES", bot_verdict="block")
+
+    assert code != 0
+    assert any("already requests changes" in error for error in out["errors"])
+
+
+def test_allows_an_approval_on_a_head_the_bot_already_blocks(gate):
+    code, out = gate(event="APPROVE", bot_verdict="block")
+
+    assert code == 0, out["errors"]
+
+
+def test_allows_a_comment_on_a_head_the_bot_already_blocks(gate):
+    code, out = gate(event="COMMENT", bot_verdict="block")
+
+    assert code == 0, out["errors"]
+
+
+def test_reads_no_block_when_the_bot_verdict_is_unknown(gate):
+    code, out = gate(event="REQUEST_CHANGES")
 
     assert code == 0, out["errors"]
