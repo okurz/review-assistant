@@ -6,8 +6,10 @@ bot owes a review, and ranks them by the age of that obligation: C1 a head the b
 review does not cover, C2 human activity after a verdict on the current head, C3 never reviewed and
 fresh, C4 never reviewed and stale, C5 nothing owed but asked for with ``--recheck``. A cycle
 fills its slots by class with reserved slots for C3/C4 so no class starves, and appends the wait
-per PR to ``<cache>/waits.csv``. Drafts, bot-authored PRs and heads the bot already covered are
-dropped; ``--only-blocked`` narrows the batch to the PRs the bot still blocks. One review
+per PR to ``<cache>/waits.csv``. Drafts without a review request from the bot, bot-authored PRs and
+heads the bot already covered are dropped; a draft someone asked the bot to review is eligible,
+because the request is the opt-in and GitHub clears it when the bot submits its review.
+``--only-blocked`` narrows the batch to the PRs the bot still blocks. One review
 session runs serially in the matching local checkout; a PR the bot still blocks on this head gets
 a comment instead of a second block, while a new head gets a full verdict, which is the verdict
 GitHub reads: the bot never dismisses its earlier blocks. A session that finds nothing new posts
@@ -134,6 +136,7 @@ CENSUS_QUERY = """query($q: String!, $cursor: String) {
       commits(last: 1) { nodes { commit { committedDate } } }
       reviews(last: 100) { nodes { author { login } state submittedAt commit { oid } } }
       comments(last: 30) { nodes { author { login } createdAt } }
+      reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
     } }
   }
 }"""
@@ -193,6 +196,7 @@ class PrFacts:
     head: str
     head_at: str
     is_draft: bool = False
+    requested_reviewers: tuple[str, ...] = ()
     bot_reviews: tuple[BotReview, ...] = ()
     human_activity_at: str = ""
     human_reviewers: int = 0
@@ -311,6 +315,17 @@ def census_scopes(owners: list[str], repos: list[str]) -> list[str]:
     return [*scopes, *(f"repo:{repo} is:pr is:open archived:false" for repo in repos)]
 
 
+def review_request_logins(node: dict[str, Any]) -> tuple[str, ...]:
+    """Return the logins the review requests of one node name.
+
+    A team request carries a slug and no login, and the batch cannot tell whether the bot is a
+    member of that team without a lookup, so a team request asks nothing of this batch.
+    """
+    nodes = (node.get("reviewRequests") or {}).get("nodes") or []
+    logins = ((item.get("requestedReviewer") or {}).get("login") for item in nodes)
+    return tuple(login for login in logins if login)
+
+
 def latest_human_activity(node: dict[str, Any], login: str) -> str:
     """Return the newest stamp of a review or comment written by someone other than the bot.
 
@@ -344,6 +359,7 @@ def facts_from_node(node: dict[str, Any], login: str) -> PrFacts:
         head=node.get("headRefOid", ""),
         head_at=head.get("committedDate", ""),
         is_draft=bool(node.get("isDraft")),
+        requested_reviewers=review_request_logins(node),
         bot_reviews=tuple(
             BotReview(
                 state=review["state"],
@@ -377,7 +393,10 @@ def parse_pr_spec(spec: str, repos: list[str]) -> tuple[str, int]:
 
 def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
     """Read one PR's facts directly, so a fixed sample needs no census."""
-    fields = "number,title,author,isDraft,createdAt,updatedAt,headRefOid,additions,deletions,reviews,comments,commits"
+    fields = (
+        "number,title,author,isDraft,createdAt,updatedAt,headRefOid,additions,deletions,"
+        "reviews,comments,commits,reviewRequests"
+    )
     res = run([gh_as_bot(), "pr", "view", str(number), "-R", repo, "--json", fields])
     if res.returncode != 0:
         msg = f"cannot read {repo}#{number}: {res.stderr.strip()}"
@@ -398,6 +417,9 @@ def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
         "commits": {"nodes": [{"commit": commits[-1]}]} if commits else {"nodes": []},
         "reviews": {"nodes": view.get("reviews") or []},
         "comments": {"nodes": view.get("comments") or []},
+        "reviewRequests": {
+            "nodes": [{"requestedReviewer": request} for request in view.get("reviewRequests") or []]
+        },
     }
     return facts_from_node(node, login)
 
@@ -826,11 +848,19 @@ def owed_work(
     now: datetime | None = None,
     cooldown: float = DEFER_RETRY_S,
 ) -> tuple[list[Candidate], dict[tuple[str, int], tuple[str, str]]]:
-    """Return the PRs that owe the bot work and, per PR, the urgency class and the owed-since stamp."""
+    """Return the PRs that owe the bot work and, per PR, the urgency class and the owed-since stamp.
+
+    A draft owes nothing unless someone asked the bot to review it, and a request this cycle cannot
+    act on (head already covered, head skipped or deferred, quota) stays pending: it belongs to the
+    requester, and clearing it would hide their intent. Nothing in this cycle removes a request;
+    GitHub clears it when the bot submits its review.
+    """
     owed: dict[tuple[str, int], tuple[str, str]] = {}
     clock = now or datetime.now(UTC)
     for facts in found:
-        if facts.is_draft or facts.author == login or (not include_bots and facts.author.endswith("[bot]")):
+        if facts.author == login or (not include_bots and facts.author.endswith("[bot]")):
+            continue
+        if facts.is_draft and login not in facts.requested_reviewers:
             continue
         if shard and facts.number % shard[1] != shard[0] % shard[1]:
             continue
