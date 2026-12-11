@@ -1602,6 +1602,11 @@ def run_review(
     before = workspace_state(checkout)
     worktree = create_worktree(checkout, cand)
     log_dir.mkdir(parents=True, exist_ok=True)
+    for stale in (
+        log_dir / f"{cand.slug}.gate.json",
+        Path(tempfile.gettempdir()) / f"{cand.slug}.gate.json",
+    ):
+        stale.unlink(missing_ok=True)
     directory = handover_dir(log_dir, cand) if handover else None
     if directory is not None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -1735,11 +1740,29 @@ def live_state(cand: Candidate, login: str) -> PrState | None:
         return None
 
 
+def gate_json_path(log_dir: Path, cand: Candidate) -> Path:
+    """Return the claim gate's verdict file: the log dir when the session honoured the env, else the temp root.
+
+    The command's fallback path is ``<temp-root>/<owner>-<repo>-<PR>.gate.json`` and a session that
+    resolves the default itself still writes there, so the host has to look in both places.
+    """
+    preferred = log_dir / f"{cand.slug}.gate.json"
+    return (
+        preferred
+        if preferred.exists()
+        else Path(tempfile.gettempdir()) / f"{cand.slug}.gate.json"
+    )
+
+
 def recorded_verdict(log_dir: Path, cand: Candidate) -> str:
     """Return the verdict the claim gate recorded for this session, empty when it wrote none."""
-    path = log_dir / f"{cand.slug}.gate.json"
     try:
-        return str(json.loads(path.read_text(encoding="utf-8")).get("event") or "")
+        return str(
+            json.loads(gate_json_path(log_dir, cand).read_text(encoding="utf-8")).get(
+                "event"
+            )
+            or ""
+        )
     except (OSError, ValueError):
         return ""
 

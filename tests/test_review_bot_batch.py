@@ -3981,3 +3981,32 @@ def test_approve_after_post_reads_the_verdict_and_releases_the_runs(
 
     assert sut.approve_after_post(cand, facts, tmp_path, dry_run=False) == [11]
     approve.assert_called_once_with(facts, verdict="APPROVE", dry_run=False)
+
+
+def test_gate_json_path_prefers_the_log_dir(sut, tmp_path):
+    cand = make_candidate(sut, number=7)
+    (tmp_path / f"{cand.slug}.gate.json").write_text("{}", encoding="utf-8")
+
+    assert sut.gate_json_path(tmp_path, cand) == tmp_path / f"{cand.slug}.gate.json"
+
+
+def test_gate_json_path_falls_back_to_the_temp_root(sut, tmp_path, monkeypatch):
+    cand = make_candidate(sut, number=7)
+    monkeypatch.setattr(sut.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    assert (
+        sut.gate_json_path(tmp_path / "logs", cand)
+        == tmp_path / f"{cand.slug}.gate.json"
+    )
+
+
+def test_run_review_removes_a_stale_gate_json(sut, tmp_path, mocker):
+    patch_checkout(mocker, sut)
+    fake_session(mocker, sut)
+    cand = make_candidate(sut)
+    stale = tmp_path / f"{cand.slug}.gate.json"
+    stale.write_text("{}", encoding="utf-8")
+
+    sut.run_review(cand, tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
+
+    assert not stale.exists()
