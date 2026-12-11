@@ -87,11 +87,28 @@ def test_census_scopes_cover_owners_and_repos(sut):
     ]
 
 
-def census_node(*, reviews: str = "", comments: str = "", head: str = "h1") -> dict[str, Any]:
+def request_nodes(*, logins: tuple[str, ...] = (), teams: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Build the reviewRequests connection of a census node from user logins and team slugs."""
     return {
+        "nodes": [
+            *({"requestedReviewer": {"login": login}} for login in logins),
+            *({"requestedReviewer": {"slug": team}} for team in teams),
+        ]
+    }
+
+
+def census_node(
+    *,
+    reviews: str = "",
+    comments: str = "",
+    head: str = "h1",
+    draft: bool = False,
+    requests: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    node = {
         "number": 7779,
         "title": "A change",
-        "isDraft": False,
+        "isDraft": draft,
         "createdAt": "2026-08-19T13:54:26Z",
         "updatedAt": "2026-11-25T23:07:12Z",
         "headRefOid": head,
@@ -101,6 +118,9 @@ def census_node(*, reviews: str = "", comments: str = "", head: str = "h1") -> d
         "reviews": {"nodes": json.loads(reviews or "[]")},
         "comments": {"nodes": json.loads(comments or "[]")},
     }
+    if requests is not None:
+        node["reviewRequests"] = requests
+    return node
 
 
 def bot_review(state: str, commit: str, submitted: str, login: str = "os-autoinst-review") -> dict[str, Any]:
@@ -149,6 +169,23 @@ def test_facts_from_node_reads_the_human_activity_from_reviews_too(sut):
     assert facts.human_activity_at == "2026-12-04T09:00:00Z"
 
 
+def test_facts_from_node_reads_the_requested_reviewer_logins(sut):
+    node = census_node(requests=request_nodes(logins=("os-autoinst-review",), teams=("reviewers",)))
+
+    facts = sut.facts_from_node(node, "os-autoinst-review")
+
+    assert facts.requested_reviewers == ("os-autoinst-review",)
+
+
+def test_facts_from_node_without_review_requests_reads_no_request(sut):
+    assert sut.facts_from_node(census_node(), "os-autoinst-review").requested_reviewers == ()
+
+
+def test_facts_from_node_ignores_a_review_request_without_a_reviewer(sut):
+    node = census_node(requests={"nodes": [{"requestedReviewer": None}]})
+    assert sut.facts_from_node(node, "os-autoinst-review").requested_reviewers == ()
+
+
 def test_census_pages_until_the_scope_is_exhausted(sut, mocker):
     first = {"pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": [census_node()]}
     second = {"pageInfo": {"hasNextPage": False, "endCursor": "c2"}, "nodes": []}
@@ -183,6 +220,7 @@ def make_facts(
     head_at="2026-11-15T00:00:00Z",
     reviews=(),
     human="",
+    requested=(),
 ):
     return sut.PrFacts(
         repo=repo,
@@ -194,6 +232,7 @@ def make_facts(
         head=head,
         head_at=head_at,
         is_draft=draft,
+        requested_reviewers=requested,
         bot_reviews=tuple(sut.BotReview(state, commit, submitted) for state, commit, submitted in reviews),
         human_activity_at=human,
         human_reviewers=0,
@@ -473,6 +512,26 @@ def test_owed_work_drops_drafts_bot_authors_and_dependency_bots(sut):
     ]
     assert owed_from(sut, facts)[0] == [1]
     assert owed_from(sut, facts, include_bots=True)[0] == [1, 4]
+
+
+def test_owed_work_reviews_a_draft_requested_from_the_bot(sut):
+    facts = [make_facts(sut, number=1, draft=True, requested=("os-autoinst-review",))]
+    assert owed_from(sut, facts)[0] == [1]
+
+
+def test_owed_work_drops_a_draft_requested_from_someone_else(sut):
+    facts = [make_facts(sut, number=1, draft=True, requested=("okurz",))]
+    assert owed_from(sut, facts)[0] == []
+
+
+def test_owed_work_drops_a_draft_requested_from_a_team_only(sut):
+    node = census_node(draft=True, requests=request_nodes(teams=("reviewers",)))
+    assert owed_from(sut, [sut.facts_from_node(node, "os-autoinst-review")])[0] == []
+
+
+def test_owed_work_drops_a_bot_authored_draft_even_when_requested(sut):
+    facts = [make_facts(sut, number=1, author="dependabot[bot]", draft=True, requested=("os-autoinst-review",))]
+    assert owed_from(sut, facts)[0] == []
 
 
 def test_owed_work_only_blocked_keeps_the_bot_block(sut):
@@ -1789,6 +1848,27 @@ def test_facts_for_pr_reads_one_pull_request(sut, fake_subprocess):
     assert facts.additions == 10
     assert facts.changed_lines == 12
     assert facts.bot_reviews == (sut.BotReview("APPROVED", "abc1234", ""),)
+    assert facts.requested_reviewers == ()
+
+
+def test_facts_for_pr_reads_the_requested_reviewers(sut, fake_subprocess):
+    view = {
+        "number": 7,
+        "author": {"login": "okurz"},
+        "isDraft": True,
+        "headRefOid": "abc1234",
+        "reviewRequests": [
+            {"__typename": "User", "login": "os-autoinst-review"},
+            {"__typename": "Team", "slug": "reviewers"},
+        ],
+        "commits": [{"committedDate": "2026-11-01T12:00:00Z"}],
+    }
+    fake_subprocess.on([sut.gh_as_bot(), "pr", "view"], stdout=json.dumps(view))
+
+    facts = sut.facts_for_pr("os-autoinst/openQA", 7, "os-autoinst-review")
+
+    assert facts.requested_reviewers == ("os-autoinst-review",)
+    assert "reviewRequests" in fake_subprocess.commands([sut.gh_as_bot(), "pr", "view"])[0][-1]
 
 
 def test_facts_for_pr_reports_a_read_failure(sut, fake_subprocess):
