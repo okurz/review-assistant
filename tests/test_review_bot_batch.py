@@ -170,7 +170,7 @@ def test_facts_from_node_reads_head_reviews_and_author(sut):
     assert facts.human_reviewers == 1
     assert facts.candidate.slug == "os-autoinst-openQA-7779"
     assert facts.state.has_bot_block is True
-    assert facts.state.blocked_on_head is False
+    assert facts.state.block_live is False
 
 
 def test_facts_from_node_keeps_the_bots_own_comments_out_of_the_human_activity(sut):
@@ -542,7 +542,7 @@ def test_pr_state_detects_stale_block(sut, mocker):
     state = sut.pr_state(make_candidate(sut), "os-autoinst-review")
     assert state.reviewed_on_head is False
     assert state.has_bot_block is True
-    assert state.blocked_on_head is False
+    assert state.block_live is False
 
 
 def test_pr_state_detects_block_on_head(sut, mocker):
@@ -556,7 +556,7 @@ def test_pr_state_detects_block_on_head(sut, mocker):
     state = sut.pr_state(make_candidate(sut), "os-autoinst-review")
     assert state.reviewed_on_head is True
     assert state.has_bot_block is True
-    assert state.blocked_on_head is True
+    assert state.block_live is True
 
 
 def test_pr_state_lifts_the_block_when_the_bot_approves_later(sut, mocker):
@@ -582,7 +582,7 @@ def test_pr_state_keeps_the_block_across_a_later_bot_comment(sut, mocker):
     mocker.patch.object(sut, "run", side_effect=[view, reviews])
     state = sut.pr_state(make_candidate(sut), "os-autoinst-review")
     assert state.has_bot_block is True
-    assert state.blocked_on_head is True
+    assert state.block_live is True
 
 
 def test_pr_state_raises_when_reviews_cannot_be_read(sut, mocker):
@@ -830,14 +830,21 @@ def test_review_command_opencode_without_auto_or_model_keeps_flags_absent(
     ]
 
 
-def test_review_command_comment_only_appends_comment_flag(sut, tmp_path):
+def test_review_command_block_live_appends_the_flag(sut, tmp_path):
     cand = make_candidate(sut, number=7)
-    assert sut.review_command(cand, tmp_path, dry_run=False, comment_only=True)[
+    assert sut.review_command(cand, tmp_path, dry_run=False, block_live=True)[
         -1
-    ].endswith("--post --comment --no-test-run")
+    ].endswith("--post --block-live --no-test-run")
     assert sut.review_command(
-        cand, tmp_path, runner="opencode", dry_run=True, comment_only=True
-    )[-1].endswith("--dry-run --comment --no-test-run")
+        cand, tmp_path, runner="opencode", dry_run=True, block_live=True
+    )[-1].endswith("--dry-run --block-live --no-test-run")
+
+
+def test_review_command_names_no_comment_flag(sut, tmp_path):
+    cmd = sut.review_command(
+        make_candidate(sut, number=7), tmp_path, dry_run=False, block_live=True
+    )
+    assert "--comment" not in cmd[-1]
 
 
 def test_review_command_bwrap_wraps_the_pi_argv_in_the_sandbox(sut, tmp_path):
@@ -1005,6 +1012,7 @@ def test_confirm_posted_accepts_a_skip_without_a_review(sut, mocker):
         make_candidate(sut),
         "bot",
         make_outcome(sut, ok=True, skipped=True),
+        intent="APPROVE",
         dry_run=False,
     ) == (
         True,
@@ -1021,6 +1029,7 @@ def test_confirm_posted_rejects_a_skip_that_failed(sut, mocker):
         make_candidate(sut),
         "bot",
         make_outcome(sut, ok=False, skipped=True),
+        intent="APPROVE",
         dry_run=False,
     ) == (
         False,
@@ -1035,7 +1044,11 @@ def test_confirm_posted_keeps_a_dry_run_single_shot(sut, mocker):
     waits = mocker.patch.object(sut, "pause")
 
     assert sut.confirm_posted(
-        make_candidate(sut), "bot", make_outcome(sut, ok=True), dry_run=True
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=True),
+        intent="APPROVE",
+        dry_run=True,
     ) == (True, "")
     read.assert_not_called()
     waits.assert_not_called()
@@ -1049,12 +1062,23 @@ def test_confirm_posted_retries_until_the_review_is_visible(sut, mocker):
         side_effect=[
             make_state(sut, head="h1"),
             make_state(sut, head="h1"),
-            make_state(sut, head="h1", reviewed_on_head=True),
+            make_state(
+                sut,
+                head="h1",
+                decisive_state="APPROVED",
+                decisive_commit="h1",
+                review_count=1,
+            ),
         ],
     )
 
     assert sut.confirm_posted(
-        make_candidate(sut), "bot", make_outcome(sut, ok=False), dry_run=False
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=False),
+        intent="APPROVE",
+        before=make_state(sut),
+        dry_run=False,
     ) == (True, "")
     assert read.call_count == 3
     assert [entry.args[0] for entry in waits.call_args_list] == list(
@@ -1067,12 +1091,135 @@ def test_confirm_posted_gives_up_after_the_last_attempt(sut, mocker):
     read = mocker.patch.object(sut, "pr_state", return_value=make_state(sut, head="h1"))
 
     assert sut.confirm_posted(
-        make_candidate(sut), "bot", make_outcome(sut, ok=False), dry_run=False
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=False),
+        intent="APPROVE",
+        before=make_state(sut),
+        dry_run=False,
     ) == (
         False,
-        "review not visible on h1",
+        "intent APPROVE, live none on h1",
     )
     assert read.call_count == sut.CONFIRM_ATTEMPTS
+
+
+def test_confirm_posted_rejects_a_comment_where_the_approval_was_meant(sut, mocker):
+    mocker.patch.object(sut, "pause")
+    mocker.patch.object(
+        sut,
+        "pr_state",
+        return_value=make_state(
+            sut,
+            head="h1",
+            decisive_state="CHANGES_REQUESTED",
+            decisive_commit="h1",
+            latest_state="COMMENTED",
+            latest_commit="h1",
+            review_count=2,
+        ),
+    )
+
+    assert sut.confirm_posted(
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=True),
+        intent="APPROVE",
+        before=make_state(sut, review_count=1),
+        dry_run=False,
+    ) == (False, "intent APPROVE, live CHANGES_REQUESTED on h1")
+
+
+def test_confirm_posted_accepts_an_approval_that_supersedes_the_block(sut, mocker):
+    mocker.patch.object(sut, "pause")
+    mocker.patch.object(
+        sut,
+        "pr_state",
+        return_value=make_state(
+            sut,
+            head="h1",
+            decisive_state="APPROVED",
+            decisive_commit="h1",
+            latest_state="APPROVED",
+            latest_commit="h1",
+            review_count=2,
+        ),
+    )
+
+    assert sut.confirm_posted(
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=True),
+        intent="APPROVE",
+        before=make_state(sut, review_count=1),
+        dry_run=False,
+    ) == (True, "")
+
+
+def test_confirm_posted_accepts_a_comment_while_the_block_stands(sut, mocker):
+    mocker.patch.object(sut, "pause")
+    mocker.patch.object(
+        sut,
+        "pr_state",
+        return_value=make_state(
+            sut,
+            head="h1",
+            decisive_state="CHANGES_REQUESTED",
+            decisive_commit="h1",
+            latest_state="COMMENTED",
+            latest_commit="h1",
+            review_count=2,
+        ),
+    )
+
+    assert sut.confirm_posted(
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=True),
+        intent="COMMENT",
+        before=make_state(sut, review_count=1),
+        dry_run=False,
+    ) == (True, "")
+
+
+def test_confirm_posted_rejects_a_run_that_adds_no_review(sut, mocker):
+    mocker.patch.object(sut, "pause")
+    mocker.patch.object(
+        sut,
+        "pr_state",
+        return_value=make_state(
+            sut,
+            head="h1",
+            decisive_state="APPROVED",
+            decisive_commit="h1",
+            review_count=1,
+        ),
+    )
+
+    assert sut.confirm_posted(
+        make_candidate(sut),
+        "bot",
+        make_outcome(sut, ok=True),
+        intent="APPROVE",
+        before=make_state(sut, review_count=1),
+        dry_run=False,
+    ) == (False, "intent APPROVE, live APPROVED on h1")
+
+
+def test_recorded_verdict_reads_the_gate_json(sut, tmp_path):
+    cand = make_candidate(sut, number=7)
+    (tmp_path / f"{cand.slug}.gate.json").write_text(
+        '{"event": "APPROVE"}', encoding="utf-8"
+    )
+    assert sut.recorded_verdict(tmp_path, cand) == "APPROVE"
+
+
+@pytest.mark.parametrize("content", [None, "{not json", "{}"])
+def test_recorded_verdict_is_empty_without_one(sut, tmp_path, content):
+    cand = make_candidate(sut, number=7)
+    if content is not None:
+        (tmp_path / f"{cand.slug}.gate.json").write_text(content, encoding="utf-8")
+    assert sut.recorded_verdict(tmp_path, cand) == ""
 
 
 def test_discover_checkouts_maps_only_github_remotes(sut, tmp_path, mocker):
@@ -2089,7 +2236,15 @@ def test_post_handover_accepts_a_reply_that_landed_despite_the_error(
 
 def test_confirm_posted_makes_no_forge_write(sut, mocker):
     mocker.patch.object(
-        sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True)
+        sut,
+        "pr_state",
+        return_value=make_state(
+            sut,
+            head="h",
+            decisive_state="APPROVED",
+            decisive_commit="h",
+            review_count=1,
+        ),
     )
     run = mocker.patch.object(sut, "run")
 
@@ -2097,6 +2252,8 @@ def test_confirm_posted_makes_no_forge_write(sut, mocker):
         make_candidate(sut, number=7),
         "os-autoinst-review",
         make_outcome(sut, ok=True),
+        intent="APPROVE",
+        before=make_state(sut),
         dry_run=False,
     ) == (True, "")
     assert run.call_count == 0
@@ -2274,6 +2431,23 @@ def test_runner_env_keeps_the_write_gate_closed_for_a_handover(sut, tmp_path):
     assert env["REVIEW_BOT_REPORT"] == str(tmp_path / "handover" / "report.md")
 
 
+def test_runner_env_records_the_gate_json(sut, tmp_path):
+    env = sut.runner_env(
+        dry_run=False, out_dir=tmp_path, gate=tmp_path / "o-r-1.gate.json"
+    )
+    assert env["REVIEW_BOT_GATE_JSON"] == str(tmp_path / "o-r-1.gate.json")
+
+
+def test_runner_env_leaves_the_gate_json_to_the_handover(sut, tmp_path):
+    env = sut.runner_env(
+        dry_run=False,
+        out_dir=tmp_path,
+        gate=tmp_path / "g.json",
+        handover=tmp_path / "handover",
+    )
+    assert "REVIEW_BOT_GATE_JSON" not in env
+
+
 def test_run_review_prepares_the_handover_directory(sut, tmp_path, mocker):
     patch_checkout(mocker, sut)
     popen = fake_session(mocker, sut)
@@ -2420,13 +2594,19 @@ def test_main_runs_each_selected_pr(sut, tmp_path, mocker, capsys):
         checkouts={"os-autoinst/openQA": tmp_path},
     )
     mocker.patch.object(sut, "pause")
-    mocker.patch.object(
+    mocker.patch.object(sut, "recorded_verdict", return_value="APPROVE")
+    posted = make_state(
+        sut, head="h", decisive_state="APPROVED", decisive_commit="h", review_count=1
+    )
+    refused = make_state(
         sut,
-        "pr_state",
-        side_effect=[
-            make_state(sut, reviewed_on_head=True),
-            *[make_state(sut)] * sut.CONFIRM_ATTEMPTS,
-        ],
+        head="h",
+        decisive_state="CHANGES_REQUESTED",
+        decisive_commit="h",
+        review_count=1,
+    )
+    mocker.patch.object(
+        sut, "pr_state", side_effect=[posted, *[refused] * sut.CONFIRM_ATTEMPTS]
     )
     run_review = mocker.patch.object(
         sut,
@@ -2453,8 +2633,17 @@ def test_main_counts_a_posted_review_after_a_timeout_as_ok(
     mocker.patch.object(
         sut, "run_review", return_value=make_outcome(sut, ok=False, log="/log/1")
     )
+    mocker.patch.object(sut, "recorded_verdict", return_value="APPROVE")
     mocker.patch.object(
-        sut, "pr_state", return_value=make_state(sut, reviewed_on_head=True)
+        sut,
+        "pr_state",
+        return_value=make_state(
+            sut,
+            head="h",
+            decisive_state="APPROVED",
+            decisive_commit="h",
+            review_count=1,
+        ),
     )
     code = sut.main(
         ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
@@ -2512,9 +2701,7 @@ def test_main_marks_an_unposted_session_as_failed(sut, tmp_path, mocker, capsys)
     assert "done: 0 ok, 1 failed" in capsys.readouterr().err
 
 
-def test_main_forces_comment_when_the_bot_already_requested_changes(
-    sut, tmp_path, mocker
-):
+def test_main_tells_the_session_the_block_is_live(sut, tmp_path, mocker):
     blocked = make_facts(
         sut,
         updated="2026-11-20T00:00:00Z",
@@ -2531,7 +2718,7 @@ def test_main_forces_comment_when_the_bot_already_requested_changes(
     sut.main(
         ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
     )
-    assert run_review.call_args.kwargs["comment_only"] is True
+    assert run_review.call_args.kwargs["block_live"] is True
 
 
 def test_main_reviews_a_new_head_for_a_new_verdict(sut, tmp_path, mocker):
@@ -2549,7 +2736,7 @@ def test_main_reviews_a_new_head_for_a_new_verdict(sut, tmp_path, mocker):
     sut.main(
         ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
     )
-    assert run_review.call_args.kwargs["comment_only"] is False
+    assert run_review.call_args.kwargs["block_live"] is False
 
 
 def test_main_rejects_watch_with_list(sut, capsys):
@@ -2838,7 +3025,14 @@ def test_confirm_posted_is_false_when_the_state_cannot_be_read(sut, mocker):
     mocker.patch.object(sut, "pr_state", side_effect=RuntimeError("502"))
     outcome = make_outcome(sut, ok=True)
 
-    assert sut.confirm_posted(make_candidate(sut), "bot", outcome, dry_run=False) == (
+    assert sut.confirm_posted(
+        make_candidate(sut),
+        "bot",
+        outcome,
+        intent="APPROVE",
+        before=make_state(sut),
+        dry_run=False,
+    ) == (
         False,
         "502",
     )
@@ -2969,7 +3163,18 @@ def test_review_candidate_reports_why_the_confirmation_failed(
     mocker.patch.object(
         sut, "run_review", return_value=make_outcome(sut, ok=True, log="/log/1")
     )
-    mocker.patch.object(sut, "pr_state", return_value=make_state(sut, head="abc123"))
+    mocker.patch.object(sut, "recorded_verdict", return_value="APPROVE")
+    mocker.patch.object(
+        sut,
+        "pr_state",
+        return_value=make_state(
+            sut,
+            head="abc123",
+            decisive_state="CHANGES_REQUESTED",
+            decisive_commit="abc123",
+            review_count=1,
+        ),
+    )
 
     sut.review_candidate(
         make_candidate(sut),
@@ -2985,7 +3190,7 @@ def test_review_candidate_reports_why_the_confirmation_failed(
 
     err = capsys.readouterr().err
     assert "FAILED  os-autoinst/openQA#1" in err
-    assert "review not visible on abc123" in err
+    assert "intent APPROVE, live CHANGES_REQUESTED on abc123" in err
 
 
 def test_runner_env_keeps_the_report_next_to_the_log(sut, monkeypatch, tmp_path):

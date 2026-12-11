@@ -10,9 +10,11 @@ per PR to ``<cache>/waits.csv``. Drafts without a review request from the bot, b
 heads the bot already covered are dropped; a draft someone asked the bot to review is eligible,
 because the request is the opt-in and GitHub clears it when the bot submits its review.
 ``--only-blocked`` narrows the batch to the PRs the bot still blocks. One review
-session runs serially in the matching local checkout; a PR the bot still blocks on this head gets
-a comment instead of a second block, while a new head gets a full verdict, which is the verdict
-GitHub reads: the bot never dismisses its earlier blocks. A session that finds nothing new posts
+session runs serially in the matching local checkout; a PR the bot still blocks on this head is told
+so with ``--block-live``: it approves a point that is resolved or withdrawn and comments only on one
+that still blocks, so no second block is stacked. A new head gets a full verdict. The bot never
+dismisses its earlier blocks, so the newer verdict is what supersedes them; a withdrawal that stays a
+comment does not exist for the forge. A session that finds nothing new posts
 no review and ends with ``--- REVIEW SKIPPED``; its head is recorded in ``<cache>/skipped.json``
 so a later cycle does not ask again. A skip is recorded only once the head's CI is finished:
 while a workflow run of the head is held for approval (``action_required``) or still running, the
@@ -91,6 +93,11 @@ RUNNER_ENV_ALLOWLIST = (
 )
 DEFAULT_INTERVAL = 300.0
 REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
+VERDICT_STATES = {
+    "APPROVE": "APPROVED",
+    "REQUEST_CHANGES": "CHANGES_REQUESTED",
+    "COMMENT": "COMMENTED",
+}
 REVIEW_ENTRY_FIELDS = 3
 JQ_REVIEWS = '.[] | "\\(.user.login)\\t\\(.state)\\t\\(.commit_id)"'
 SKIP_MARKER = "--- REVIEW SKIPPED"
@@ -171,7 +178,12 @@ class PrState:
     head: str
     reviewed_on_head: bool = False
     has_bot_block: bool = False
-    blocked_on_head: bool = False
+    block_live: bool = False
+    decisive_state: str = ""
+    decisive_commit: str = ""
+    latest_state: str = ""
+    latest_commit: str = ""
+    review_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -224,12 +236,8 @@ class PrFacts:
     @property
     def state(self) -> PrState:
         """Derive the review state from the bot reviews the census returned."""
-        bot = [(review.state, review.commit) for review in self.bot_reviews]
-        return PrState(
-            head=self.head,
-            reviewed_on_head=any(commit == self.head for _state, commit in bot),
-            has_bot_block=still_blocked(bot),
-            blocked_on_head=blocked_on_head(bot, self.head),
+        return state_from_reviews(
+            self.head, [(review.state, review.commit) for review in self.bot_reviews]
         )
 
 
@@ -280,14 +288,31 @@ def still_blocked(bot: list[tuple[str, str]]) -> bool:
     return bool(decisive) and decisive[-1][0] == "CHANGES_REQUESTED"
 
 
-def blocked_on_head(bot: list[tuple[str, str]], head: str) -> bool:
-    """Return whether the bot's block covers this head, so a re-review can only comment."""
+def block_live(bot: list[tuple[str, str]], head: str) -> bool:
+    """Return whether the bot's block covers this head, so a re-review must not stack another."""
     return (
         still_blocked(bot)
         and next(
             (commit for state, commit in reversed(bot) if state != "COMMENTED"), ""
         )
         == head
+    )
+
+
+def state_from_reviews(head: str, bot: list[tuple[str, str]]) -> PrState:
+    """Build the review state of one head from the bot's reviews, oldest first."""
+    decisive = [(state, commit) for state, commit in bot if state != "COMMENTED"]
+    latest = bot[-1] if bot else ("", "")
+    return PrState(
+        head=head,
+        reviewed_on_head=any(commit == head for _state, commit in bot),
+        has_bot_block=still_blocked(bot),
+        block_live=block_live(bot, head),
+        decisive_state=decisive[-1][0] if decisive else "",
+        decisive_commit=decisive[-1][1] if decisive else "",
+        latest_state=latest[0],
+        latest_commit=latest[1],
+        review_count=len(bot),
     )
 
 
@@ -619,12 +644,8 @@ def pr_state(cand: Candidate, login: str) -> PrState:
         for entry in entries
         if len(entry) == REVIEW_ENTRY_FIELDS and entry[1] in REVIEW_STATES
     ]
-    bot = [(state, commit) for user, state, commit in entries if user == login]
-    return PrState(
-        head=head,
-        reviewed_on_head=any(commit == head for _state, commit in bot),
-        has_bot_block=still_blocked(bot),
-        blocked_on_head=blocked_on_head(bot, head),
+    return state_from_reviews(
+        head, [(state, commit) for user, state, commit in entries if user == login]
     )
 
 
@@ -1183,7 +1204,7 @@ def review_command(
     dry_run: bool,
     model: str = "",
     auto: bool = False,
-    comment_only: bool = False,
+    block_live: bool = False,
     extra_args: list[str] | None = None,
     out_dir: Path | None = None,
     worktree: Path | None = None,
@@ -1196,7 +1217,7 @@ def review_command(
         else ("--dry-run" if dry_run else "--post")
     )
     # The unattended session runs no command from the PR: the diff decides, never an execution.
-    suffix = " --comment" if comment_only else ""
+    suffix = " --block-live" if block_live else ""
     suffix += " --no-test-run"
     extra = extra_args or []
     if runner == "opencode":
@@ -1248,6 +1269,7 @@ def runner_env(
     dry_run: bool,
     out_dir: Path,
     report: Path | None = None,
+    gate: Path | None = None,
     worktree: Path | None = None,
     handover: Path | None = None,
 ) -> dict[str, str]:
@@ -1265,6 +1287,8 @@ def runner_env(
     if handover is not None:
         env["REVIEW_BOT_REPORT"] = str(handover / "report.md")
         return env
+    if gate is not None:
+        env["REVIEW_BOT_GATE_JSON"] = str(gate)
     if not dry_run:
         env["REVIEW_BOT_POST"] = "1"
         if report is not None:
@@ -1567,7 +1591,7 @@ def run_review(
     dry_run: bool,
     model: str = "",
     auto: bool = False,
-    comment_only: bool = False,
+    block_live: bool = False,
     extra_args: list[str] | None = None,
     log_dir: Path,
     timeout: float,
@@ -1589,7 +1613,7 @@ def run_review(
         dry_run=dry_run,
         model=model,
         auto=auto,
-        comment_only=comment_only,
+        block_live=block_live,
         extra_args=extra_args,
         out_dir=log_dir,
         worktree=worktree,
@@ -1605,6 +1629,7 @@ def run_review(
                     dry_run=dry_run,
                     out_dir=log_dir,
                     report=log_dir / f"{cand.slug}.report.md",
+                    gate=log_dir / f"{cand.slug}.gate.json",
                     worktree=worktree,
                     handover=directory,
                 ),
@@ -1702,13 +1727,47 @@ def approve_after_post(
     return approve_held_runs(facts, verdict=verdict, dry_run=dry_run)
 
 
-def confirm_posted(
-    cand: Candidate, login: str, outcome: ReviewOutcome, *, dry_run: bool
-) -> tuple[bool, str]:
-    """Return whether the review is visible on the head, and why not when it is not.
+def live_state(cand: Candidate, login: str) -> PrState | None:
+    """Read one PR's review state, None when the API cannot be read."""
+    try:
+        return pr_state(cand, login)
+    except RuntimeError:
+        return None
 
-    The API is the source of truth, so a review that is still propagating is re-read a bounded
-    number of times before the post counts as failed.
+
+def recorded_verdict(log_dir: Path, cand: Candidate) -> str:
+    """Return the verdict the claim gate recorded for this session, empty when it wrote none."""
+    path = log_dir / f"{cand.slug}.gate.json"
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8")).get("event") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def verdict_is_live(state: PrState, intent: str) -> bool:
+    """Return whether the live reviews carry the state the intended verdict names."""
+    wanted = VERDICT_STATES.get(intent)
+    if wanted is None:
+        return False
+    if wanted == "COMMENTED":
+        return state.latest_state == wanted and state.latest_commit == state.head
+    return state.decisive_state == wanted and state.decisive_commit == state.head
+
+
+def confirm_posted(
+    cand: Candidate,
+    login: str,
+    outcome: ReviewOutcome,
+    *,
+    intent: str,
+    before: PrState | None = None,
+    dry_run: bool,
+) -> tuple[bool, str]:
+    """Return whether the review the session meant to post is the live one, and why not when it is not.
+
+    The API is the source of truth: GitHub keeps a reviewer's latest decisive review, so an intent
+    that landed as another state leaves the earlier verdict standing, which no comment can fix. A
+    post that adds no review is not a post either, so the count has to grow.
     """
     if outcome.skipped or dry_run:
         return outcome.ok, ""
@@ -1721,9 +1780,10 @@ def confirm_posted(
         except RuntimeError as err:
             reason = str(err)
             continue
-        if state.reviewed_on_head:
+        new_review = state.review_count > (before.review_count if before else 0)
+        if new_review and verdict_is_live(state, intent):
             return True, ""
-        reason = f"review not visible on {state.head}"
+        reason = f"intent {intent or 'none'}, live {state.decisive_state or 'none'} on {state.head}"
     return False, reason
 
 
@@ -1900,35 +1960,33 @@ def handover_mode(args: argparse.Namespace) -> bool:
     return (args.runner == "bwrap" and not args.dry_run) or args.no_post
 
 
-def already_reviewed(cand: Candidate, login: str) -> str:
-    """Return the head when the bot already reviewed it, else an empty string.
+def post_and_confirm(
+    cand: Candidate,
+    log_dir: Path,
+    login: str,
+    outcome: ReviewOutcome,
+    *,
+    before: PrState | None = None,
+) -> tuple[bool, str]:
+    """Post one validated handover and confirm the intended verdict is the live one.
 
     Two batches can decide to review one head from the same census (a mis-configured shard, or a
-    supervisor that started a second batch), and both would post a review seconds apart. The census
-    state is a snapshot, so the state is re-read here, next to the write it guards.
+    supervisor that started a second batch), and both would post seconds apart. The census state is
+    a snapshot, so the state is re-read here, next to the write it guards.
     """
-    try:
-        state = pr_state(cand, login)
-    except RuntimeError:
-        return ""
-    return state.head if state.reviewed_on_head else ""
-
-
-def post_and_confirm(
-    cand: Candidate, log_dir: Path, login: str, outcome: ReviewOutcome
-) -> tuple[bool, str]:
-    """Post one validated handover and confirm the review is visible on the head."""
     try:
         handover = read_handover(cand, handover_dir(log_dir, cand))
     except RuntimeError as err:
         return False, str(err)
-    head = already_reviewed(cand, login)
-    if head:
-        return True, f"already reviewed on {head}"
+    state = live_state(cand, login)
+    if state is not None and state.reviewed_on_head:
+        return True, f"already reviewed on {state.head}"
     posted, reason = post_handover(cand, handover)
     if not posted:
         return False, reason
-    return confirm_posted(cand, login, outcome, dry_run=False)
+    return confirm_posted(
+        cand, login, outcome, intent=handover.event, before=before, dry_run=False
+    )
 
 
 def settle(
@@ -1938,6 +1996,7 @@ def settle(
     args: argparse.Namespace,
     log_dir: Path,
     login: str,
+    before: PrState | None = None,
 ) -> tuple[bool, str]:
     """Turn one session's output into (ok, reason): post it, confirm it, or explain why neither ran."""
     if outcome.reason:
@@ -1946,8 +2005,16 @@ def settle(
         posted = outcome.log.read_text(encoding="utf-8", errors="replace")
         return True, withheld_reason(posted)
     if post_from_host(args) and not outcome.skipped:
-        return post_and_confirm(cand, log_dir, login, outcome)
-    return confirm_posted(cand, login, outcome, dry_run=args.dry_run or args.no_post)
+        return post_and_confirm(cand, log_dir, login, outcome, before=before)
+    dry_run = args.dry_run or args.no_post
+    return confirm_posted(
+        cand,
+        login,
+        outcome,
+        intent="" if dry_run else recorded_verdict(log_dir, cand),
+        before=before,
+        dry_run=dry_run,
+    )
 
 
 def track_outcome(
@@ -2010,7 +2077,7 @@ def review_candidate(
             dry_run=args.dry_run,
             model=args.model,
             auto=args.auto,
-            comment_only=state.blocked_on_head,
+            block_live=state.block_live,
             extra_args=args.runner_args,
             log_dir=log_dir,
             timeout=args.timeout,
@@ -2027,7 +2094,9 @@ def review_candidate(
         skips=skips,
         deferrals=deferrals if deferrals is not None else {},
     )
-    ok, reason = settle(cand, outcome, args=args, log_dir=log_dir, login=login)
+    ok, reason = settle(
+        cand, outcome, args=args, log_dir=log_dir, login=login, before=state
+    )
     if ok and not outcome.skipped and facts is not None and post_from_host(args):
         released = approve_after_post(cand, facts, log_dir, dry_run=args.dry_run)
         if released:
