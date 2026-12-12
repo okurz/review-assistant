@@ -1740,6 +1740,13 @@ def live_state(cand: Candidate, login: str) -> PrState | None:
         return None
 
 
+def reviewed_since_census(state: PrState, before: PrState | None) -> bool:
+    """Return whether a review landed on this head after the census the run was scheduled from."""
+    if before is None:
+        return state.reviewed_on_head
+    return state.reviewed_on_head and state.review_count > before.review_count
+
+
 def gate_json_path(log_dir: Path, cand: Candidate) -> Path:
     """Return the claim gate's verdict file: the log dir when the session honoured the env, else the temp root.
 
@@ -1995,14 +2002,16 @@ def post_and_confirm(
 
     Two batches can decide to review one head from the same census (a mis-configured shard, or a
     supervisor that started a second batch), and both would post seconds apart. The census state is
-    a snapshot, so the state is re-read here, next to the write it guards.
+    a snapshot, so the state is re-read here, next to the write it guards: only a review count that
+    grew since that snapshot proves another session posted, while a head the bot already reviewed in
+    an earlier cycle still needs its new verdict.
     """
     try:
         handover = read_handover(cand, handover_dir(log_dir, cand))
     except RuntimeError as err:
         return False, str(err)
     state = live_state(cand, login)
-    if state is not None and state.reviewed_on_head:
+    if state is not None and reviewed_since_census(state, before):
         return True, f"already reviewed on {state.head}"
     posted, reason = post_handover(cand, handover)
     if not posted:

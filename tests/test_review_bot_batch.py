@@ -1003,6 +1003,70 @@ def test_post_and_confirm_refuses_a_second_review_on_the_same_head(
     assert post.call_count == 0
 
 
+def test_post_and_confirm_posts_a_new_verdict_on_a_reviewed_head(sut, tmp_path, mocker):
+    mocker.patch.object(
+        sut,
+        "read_handover",
+        return_value=sut.Handover(
+            directory=tmp_path, event="APPROVE", body="", inline=(), replies=()
+        ),
+    )
+    post = mocker.patch.object(sut, "post_handover", return_value=(True, ""))
+    mocker.patch.object(
+        sut,
+        "pr_state",
+        side_effect=[
+            make_state(sut, head="abc", reviewed_on_head=True, review_count=1),
+            make_state(
+                sut,
+                head="abc",
+                reviewed_on_head=True,
+                review_count=2,
+                decisive_state="APPROVED",
+                decisive_commit="abc",
+            ),
+        ],
+    )
+
+    ok, reason = sut.post_and_confirm(
+        make_candidate(sut),
+        tmp_path,
+        "bot",
+        make_outcome(sut, ok=True, log=str(tmp_path)),
+        before=make_state(sut, head="abc", review_count=1),
+    )
+
+    assert (ok, reason) == (True, "")
+    assert post.call_count == 1
+
+
+def test_post_and_confirm_skips_a_head_another_batch_reviewed(sut, tmp_path, mocker):
+    mocker.patch.object(
+        sut,
+        "read_handover",
+        return_value=sut.Handover(
+            directory=tmp_path, event="APPROVE", body="", inline=(), replies=()
+        ),
+    )
+    post = mocker.patch.object(sut, "post_handover")
+    mocker.patch.object(
+        sut,
+        "pr_state",
+        return_value=make_state(sut, head="abc", reviewed_on_head=True, review_count=2),
+    )
+
+    ok, reason = sut.post_and_confirm(
+        make_candidate(sut),
+        tmp_path,
+        "bot",
+        make_outcome(sut, ok=True, log=str(tmp_path)),
+        before=make_state(sut, head="abc", review_count=1),
+    )
+
+    assert (ok, reason) == (True, "already reviewed on abc")
+    assert post.call_count == 0
+
+
 def test_confirm_posted_accepts_a_skip_without_a_review(sut, mocker):
     mocker.patch.object(
         sut, "pr_state", side_effect=AssertionError("a skip needs no API lookup")
