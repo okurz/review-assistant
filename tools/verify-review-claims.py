@@ -165,6 +165,21 @@ class Pull:
         self._ci = None
         self._review_commits = None
 
+    def bot_verdict(self, bot):
+        """Return the state of the bot's latest decisive review on the head, empty when it has none."""
+        decisive = [
+            review
+            for review in (self.data.get("reviews") or [])
+            if (review.get("author") or {}).get("login") == bot
+            and review.get("state") in ("APPROVED", "CHANGES_REQUESTED")
+        ]
+        if not decisive:
+            return ""
+        latest = decisive[-1]
+        if (latest.get("commit") or {}).get("oid") != self.head:
+            return ""
+        return latest.get("state") or ""
+
     def review_commits(self):
         """Map the numeric review id to the commit that review judged, read once.
 
@@ -528,10 +543,14 @@ def comment_link(comment, repo, pr):
     )
 
 
-def open_points_block(threads, bot, repo, pr):
+def open_points_block(threads, bot, repo, pr, approved=False):
     """Return the bot's unanswered points as one permalink bullet each, so the author lands in the
-    thread instead of searching for a path or a paraphrase of the discussion."""
-    if not threads:
+    thread instead of searching for a path or a paraphrase of the discussion.
+
+    An approval on the head means nothing of the bot's own is open, so a thread it withdrew (it can
+    answer but not resolve it) is history, not a blocking point.
+    """
+    if not threads or approved:
         return ""
     bullets = []
     for root in still_open(threads, bot):
@@ -939,7 +958,12 @@ def main():
     one_liner = compose_one_liner(
         round_text, len(open_roots), last_review_date(pull, bot)
     )
-    open_points = open_points_block(threads, bot, args.repo, args.pr) if bot else ""
+    approved = bool(bot) and pull.bot_verdict(bot) == "APPROVED"
+    open_points = (
+        open_points_block(threads, bot, args.repo, args.pr, approved=approved)
+        if bot
+        else ""
+    )
     errors.extend(link_errors(f"{text}\n{round_text}"))
     if len(one_liner) > MAX_ONE_LINER:
         errors.append(f"one-liner is {len(one_liner)} chars, limit {MAX_ONE_LINER}")

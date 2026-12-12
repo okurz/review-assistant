@@ -1177,3 +1177,29 @@ def test_reads_no_block_when_the_bot_verdict_is_unknown(gate):
     code, out = gate(event="REQUEST_CHANGES")
 
     assert code == 0, out["errors"]
+
+
+def test_an_approval_on_the_head_leaves_no_blocking_list(gate):
+    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
+    reviews = [
+        {
+            "author": {"login": BOT},
+            "state": "APPROVED",
+            "commit": {"oid": HEAD},
+            "submittedAt": "2026-12-01T00:00:00Z",
+        }
+    ]
+
+    code, out = gate(draft="", threads=threads, view=pr_view(reviews=reviews))
+
+    assert code == 0, out["errors"]
+    assert "blocking:" not in out["body"]
+
+
+def test_an_open_point_stays_listed_without_an_approval_on_the_head(gate):
+    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
+
+    code, out = gate(draft="", threads=threads)
+
+    assert code == 0, out["errors"]
+    assert "blocking:" in out["body"]
