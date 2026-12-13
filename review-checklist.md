@@ -74,7 +74,7 @@ Distilled from `review-learnings.md`. Read by `/pre-push-review` and `/address-r
 - Was every test run started through the repo's own target (`make test-unit-and-integration TESTS=<file>`) instead of bare `prove -l`, so a harness failure is not misreported as "cannot be executed locally"?
 - Is a new Python test file executed by a Makefile target or CI job (this repo only runs `ruff`), or would its assertions never run?
 - Do packaging conditionals agree: units in `%files`, the script behind `%if %{with python_scripts}`, and a matching `%exclude` or `%if`, so rpmbuild does not stop on unpackaged files?
-- Does `git log --format=%B origin/master..HEAD` show a `Related issue: https://progress.opensuse.org/issues/<id>` line in every feature/fix commit (not only the PR body), was the ticket created before the first commit and does its subject describe this change (open it and read the subject), and does the PR body avoid claims the diff and CI already show?
+- Where a ticket exists, does `git log --format=%B origin/master..HEAD` show a `Related issue: https://progress.opensuse.org/issues/<id>` line in every feature/fix commit (not only the PR body), was that ticket created before the first commit and does its subject describe this change (open it and read the subject)? A change that genuinely needs no ticket (docs, config, a policy flip in one file) must not invent one: ask whether the PR body states why there is none, and never block on a missing trailer alone. Does the PR body avoid claims the diff and CI already show?
 
 ## Salt states
 
