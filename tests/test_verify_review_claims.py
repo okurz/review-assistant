@@ -1114,3 +1114,38 @@ def test_an_edit_without_a_body_is_refused(gate):
     assert any("edit of comment 1 has no body" in error for error in out["errors"]), (
         out["errors"]
     )
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        {
+            "__typename": "StatusContext",
+            "context": "ci/circleci: test",
+            "state": "ERROR",
+            "targetUrl": "",
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "ci",
+            "conclusion": "STARTUP_FAILURE",
+            "detailsUrl": "",
+        },
+    ],
+)
+def test_treats_errored_and_unstarted_checks_as_failing(gate, check):
+    view = pr_view()
+    view["statusCheckRollup"] = [check]
+
+    code, out = gate(draft="CI in progress, see the run.\n", view=view)
+
+    assert code != 0
+    assert any("failing checks" in error for error in out["errors"])
+
+
+def test_allows_prose_about_code_threads(gate):
+    code, out = gate(
+        draft="The thread pool is never joined, so every shutdown leaks a worker.\n"
+    )
+
+    assert code == 0, out["errors"]

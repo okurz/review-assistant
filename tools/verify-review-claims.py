@@ -17,7 +17,15 @@ import sys
 import urllib.error
 import urllib.request
 
-FAIL_STATES = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STALE"}
+FAIL_STATES = {
+    "FAILURE",
+    "TIMED_OUT",
+    "CANCELLED",
+    "ACTION_REQUIRED",
+    "STALE",
+    "ERROR",
+    "STARTUP_FAILURE",
+}
 REPORT_SECTIONS = {"Verified by execution": "verified", "Read only": "readonly"}
 BOOKKEEPING = ("Basis:", "Round:", "Verified by execution", "Read only", "<details>")
 UNSAFE = (
@@ -325,7 +333,7 @@ DISCUSSION_LINK = re.compile(
 )
 URL = re.compile(r"https?://\S+")
 THREAD_PROSE = re.compile(
-    r"(?i)(?:\b(?:this|these|that|those|the|same|own|its|his|her|their)\s+"
+    r"(?i)(?:\b(?:this|these|that|those|same|own|its|his|her|their)\s+"
     r"(?:thread|discussion)s?\b|"
     r"\b(?:in|from|within)\s+(?:this|that|the|an?|its own|their|his|her|same)\s+comments?\b)"
 )
