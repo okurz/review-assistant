@@ -4,5 +4,5 @@ set -eu
 template="${REVIEW_BOT_PI_AGENT_TEMPLATE:-/opt/review-bot/pi-agent}"
 agent="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
 mkdir -p "$agent/prompts"
-cp -a "$template"/. "$agent"/
+cp -R "$template"/. "$agent"/
 exec "$@"
