@@ -26,7 +26,7 @@ RUN git clone --quiet https://github.com/os-autoinst/openQA-skill.git /tmp/openq
 
 WORKDIR /home/reviewbot
 RUN mkdir -p bin .cache/review-bot .config/opencode/commands .config/opencode/tools \
-        .pi/agent/prompts .config/gh-read .config/gh-write .secrets /var/tmp/review-bot
+        .pi/agent/prompts .config/gh .secrets /var/tmp/review-bot
 
 COPY --chmod=0755 review-bot-batch review-loop-supervise pi-review-bwrap review-sandbox-argv /home/reviewbot/bin/
 COPY commands/review-as-bot.md commands/review-as-bot-batch.md /home/reviewbot/.config/opencode/commands/

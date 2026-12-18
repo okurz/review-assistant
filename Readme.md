@@ -63,7 +63,8 @@ The container image and Kubernetes manifests run today's loop without the
 operator's host: `Containerfile`, `contrib/pi/`, `contrib/kubernetes/` and
 `doc/deployment.md`. Local installs keep the documented `gh-as-bot` wrappers;
 the deployment configures the bot account directly (`REVIEW_BOT_GH=gh`) and
-keeps the write config out of the sandbox.
+runs the loop in one hardened container where unprivileged user namespaces are
+unavailable; stronger split-container credential isolation is a follow-up.
 
 ## Test
 

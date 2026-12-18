@@ -37,12 +37,8 @@ spec:
               value: /tmp
             - name: REVIEW_BOT_GH
               value: gh
-            - name: REVIEW_BOT_GH_READ_CONFIG_DIR
-              value: /home/reviewbot/.config/gh-read
-            - name: GH_CONFIG_DIR
-              value: /home/reviewbot/.config/gh-write
             - name: REVIEW_LOOP_RUNNER
-              value: bwrap
+              value: pi
             - name: REVIEW_LOOP_MODEL
               value: qwen4-35b-a3b
             - name: REVIEW_LOOP_SHARDS
@@ -88,12 +84,8 @@ spec:
             - name: work
               mountPath: /var/tmp/review-bot
             - name: secrets
-              mountPath: /home/reviewbot/.config/gh-read/hosts.yml
-              subPath: gh-read-hosts.yml
-              readOnly: true
-            - name: secrets
-              mountPath: /home/reviewbot/.config/gh-write/hosts.yml
-              subPath: gh-write-hosts.yml
+              mountPath: /home/reviewbot/.config/gh/hosts.yml
+              subPath: gh-hosts.yml
               readOnly: true
             - name: secrets
               mountPath: /home/reviewbot/.secrets/helmcode_api_key
@@ -114,9 +106,7 @@ spec:
             secretName: review-bot-secrets
             defaultMode: 0440
             items:
-              - key: gh-read-hosts.yml
-                path: gh-read-hosts.yml
-              - key: gh-write-hosts.yml
-                path: gh-write-hosts.yml
+              - key: gh-hosts.yml
+                path: gh-hosts.yml
               - key: helmcode_api_key
                 path: helmcode_api_key
