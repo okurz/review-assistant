@@ -28,11 +28,12 @@ WORKDIR /home/reviewbot
 RUN mkdir -p bin .cache/review-bot .config/opencode/commands .config/opencode/tools \
         .pi/agent/prompts .config/gh .secrets /var/tmp/review-bot
 
-COPY --chmod=0755 review-bot-batch review-loop-supervise pi-review-bwrap review-sandbox-argv /home/reviewbot/bin/
+COPY --chmod=0755 review-bot-batch review-loop-supervise pi-review-bwrap review-sandbox-argv review-bot-entrypoint /home/reviewbot/bin/
 COPY commands/review-as-bot.md commands/review-as-bot-batch.md /home/reviewbot/.config/opencode/commands/
-COPY commands/review-as-bot.md commands/review-as-bot-batch.md /home/reviewbot/.pi/agent/prompts/
+COPY commands/review-as-bot.md commands/review-as-bot-batch.md /opt/review-bot/pi-agent/prompts/
 COPY tools/verify-review-claims.py /home/reviewbot/.config/opencode/tools/verify-review-claims.py
 COPY review-checklist.md review-elevated-risk.md /home/reviewbot/.config/opencode/
+COPY contrib/pi/settings.json contrib/pi/models.json /opt/review-bot/pi-agent/
 COPY contrib/pi/settings.json contrib/pi/models.json /home/reviewbot/.pi/agent/
 
 RUN chown -R 10001:10001 /home/reviewbot /var/tmp/review-bot
@@ -42,4 +43,4 @@ ENV HOME=/home/reviewbot \
     TMPDIR=/tmp
 
 USER 10001:10001
-ENTRYPOINT ["/home/reviewbot/bin/review-loop-supervise", "0"]
+ENTRYPOINT ["/home/reviewbot/bin/review-bot-entrypoint", "/home/reviewbot/bin/review-loop-supervise", "0"]

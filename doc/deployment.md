@@ -35,7 +35,9 @@ private skills.
 - `/home/reviewbot/.cache/review-bot` is a cluster PVC holding `skipped.json`,
   `deferred.json`, `waits.csv`, shallow clones and `cycle.log`.
 - `/tmp` is a 2 Gi emptyDir for PR worktrees and `/tmp/heartbeat`; `/var/tmp/review-bot`
-  is a 512 Mi emptyDir for per-PR logs.
+  is a 512 Mi emptyDir for per-PR logs; `/home/reviewbot/.pi/agent` is a 256 Mi emptyDir
+  populated at startup from `/opt/review-bot/pi-agent` because `pi` writes trust and
+  session files into its agent directory.
 - The liveness and readiness probes require `/tmp/heartbeat` to be younger than
   300 seconds; the supervisor touches it on every loop iteration.
 

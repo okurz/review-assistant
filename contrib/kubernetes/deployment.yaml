@@ -83,6 +83,8 @@ spec:
               mountPath: /tmp
             - name: work
               mountPath: /var/tmp/review-bot
+            - name: pi-agent
+              mountPath: /home/reviewbot/.pi/agent
             - name: secrets
               mountPath: /home/reviewbot/.config/gh/hosts.yml
               subPath: gh-hosts.yml
@@ -101,6 +103,9 @@ spec:
         - name: work
           emptyDir:
             sizeLimit: 512Mi
+        - name: pi-agent
+          emptyDir:
+            sizeLimit: 256Mi
         - name: secrets
           secret:
             secretName: review-bot-secrets
