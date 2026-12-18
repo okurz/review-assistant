@@ -1132,8 +1132,7 @@ def create_worktree(
 ) -> Path:
     """Add a detached worktree at the fetched PR head and return where it is."""
     path = root / cand.slug
-    if path.exists():
-        remove_worktree(checkout, path)
+    remove_worktree(checkout, path)
     res = run(
         [
             "git",
@@ -1156,7 +1155,8 @@ def remove_worktree(checkout: Path, path: Path) -> None:
     """Drop the worktree and its registration, whatever the session left behind.
 
     A session that locked its worktree, or died mid-write, must not leave a registration that the
-    workspace check then reports as a changed checkout.
+    workspace check then reports as a changed checkout. The directory may already be gone after a
+    restart cleared the temporary root while the checkout on persistent storage kept the registration.
     """
     run(
         [

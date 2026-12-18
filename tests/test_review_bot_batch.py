@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import time
 from datetime import UTC, datetime, timedelta
@@ -1920,6 +1921,11 @@ def test_facts_from_node_carries_the_diff_size(sut):
 def test_create_worktree_adds_a_detached_worktree_at_the_fetched_head(
     sut, tmp_path, fake_subprocess
 ):
+    fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "remove"], stdout="")
+    fake_subprocess.on(
+        ["git", "-C", str(tmp_path), "rev-parse"], stdout=f"{tmp_path}/.git\n"
+    )
+    fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "prune"], stdout="")
     fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "add"], stdout="")
     cand = sut.Candidate(
         "os-autoinst/openQA", 7, "A change", "okurz", "2026-01-01T00:00:00Z"
@@ -1948,7 +1954,60 @@ def test_create_worktree_clears_a_leftover_path_first(
     remove.assert_called_once_with(tmp_path, stale)
 
 
+def test_create_worktree_clears_a_registration_whose_directory_is_gone(
+    sut, tmp_path, fake_subprocess, mocker
+):
+    cand = make_candidate(sut, number=7, repo="os-autoinst/openQA")
+    fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "add"], stdout="")
+    remove = mocker.patch.object(sut, "remove_worktree")
+    sut.create_worktree(tmp_path, cand, root=tmp_path)
+    remove.assert_called_once_with(tmp_path, tmp_path / cand.slug)
+
+
+def test_create_worktree_recovers_after_its_directory_was_removed(sut, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo / "file.txt").write_text("content\n", encoding="utf-8")
+    subprocess.run([*git, "add", "file.txt"], check=True)
+    subprocess.run(
+        [
+            *git,
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=a",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "init",
+        ],
+        check=True,
+    )
+    head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (repo / ".git" / "FETCH_HEAD").write_text(
+        f"{head}\t\tbranch 'main' of /tmp/repo\n", encoding="utf-8"
+    )
+    root = tmp_path / "worktrees"
+    root.mkdir()
+    cand = make_candidate(sut, number=7, repo="os-autoinst/openQA")
+    path = root / cand.slug
+    subprocess.run([*git, "worktree", "add", "--detach", str(path), head], check=True)
+    shutil.rmtree(path)
+    assert sut.create_worktree(repo, cand, root=root) == path
+    assert (path / "file.txt").read_text(encoding="utf-8") == "content\n"
+
+
 def test_create_worktree_reports_a_git_failure(sut, tmp_path, fake_subprocess):
+    fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "remove"], stdout="")
+    fake_subprocess.on(
+        ["git", "-C", str(tmp_path), "rev-parse"], stdout=f"{tmp_path}/.git\n"
+    )
+    fake_subprocess.on(["git", "-C", str(tmp_path), "worktree", "prune"], stdout="")
     fake_subprocess.on(
         ["git", "-C", str(tmp_path), "worktree", "add"],
         stderr="no such ref",
