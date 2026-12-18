@@ -16,6 +16,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 FAIL_STATES = {
     "FAILURE",
@@ -53,9 +54,18 @@ SRI_SIZES = {"256": 32, "384": 48, "512": 64}
 # A link is data, not a payload: `os-autoinst/openQA/commit/<sha>` reads as a base64 run, so
 # codecov's coverage comment would force a COMMENT on every openQA PR and block every approval.
 LINK = re.compile(r"https?://\S+")
-IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(([^)\s]+)")
+INLINE_IMAGE = re.compile(r"!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^)\s]+))")
+REFERENCE_IMAGE = re.compile(r"!\[([^\]]*)\]\[([^\]]*)\]")
+REFERENCE_DEFINITION = re.compile(r"(?m)^\s*\[([^\]]+)\]:\s*(?:<([^>]+)>|(\S+))")
+HTML_IMAGE = re.compile(
+    r"<img\b[^>]*?\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))",
+    re.IGNORECASE,
+)
 ALLOWED_IMAGE_HOSTS = ("github.com", "githubusercontent.com")
+GREEN_CHECK_STATES = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 VERIFIED_ENTRY = re.compile(r"^`([^`]+)`\s+at\s+([0-9a-f]{7,40}):\s*exit 0$")
+EVIDENCE_COMMAND = re.compile(r"^\$\s+(.*)$")
+EVIDENCE_EXIT = re.compile(r"^exit=(-?\d+)\s*$")
 # Fixed prose markers, matched literally: the scan decides nothing semantically, it only refuses to
 # let an instruction that names an action reach the verdict, the credentials or the host.
 INJECTION_MARKERS = (
@@ -153,7 +163,9 @@ class Pull:
                 "reviews,reviewDecision,statusCheckRollup,files,headRefOid",
             ]
         )
-        self.head = self.data.get("headRefOid") or head
+        self.live_head = self.data.get("headRefOid") or ""
+        self.requested_head = head
+        self.head = self.live_head or head
         self.title = self.data.get("title") or ""
         self.body = self.data.get("body") or ""
         self.comments = self.data.get("comments") or []
@@ -617,6 +629,34 @@ def is_encoded_blob(text):
     return "/" not in text or "+" in text or "=" in text
 
 
+def normalize_reference(label):
+    return " ".join(label.split()).casefold()
+
+
+def image_urls(text):
+    """Yield every image URL in Markdown inline, reference-style, and HTML image forms."""
+    for m in INLINE_IMAGE.finditer(text):
+        yield m.group(1) or m.group(2)
+    definitions = {
+        normalize_reference(m.group(1)): m.group(2) or m.group(3)
+        for m in REFERENCE_DEFINITION.finditer(text)
+    }
+    for m in REFERENCE_IMAGE.finditer(text):
+        label = m.group(2).strip() or m.group(1).strip()
+        url = definitions.get(normalize_reference(label))
+        if url:
+            yield url
+    for m in HTML_IMAGE.finditer(text):
+        yield m.group(1) or m.group(2) or m.group(3)
+
+
+def image_host(url):
+    candidate = (
+        url if "://" in url else ("https:" + url if url.startswith("//") else url)
+    )
+    return urlsplit(candidate).hostname or ""
+
+
 def exfil_reasons(text):
     """Return why ``text`` would leak data out of the host when posted."""
     reasons = []
@@ -630,9 +670,8 @@ def exfil_reasons(text):
         if is_encoded_blob(blob.group(0)):
             reasons.append(f"carries a {len(blob.group(0))}-char base64 blob")
             break
-    for m in IMAGE_LINK.finditer(text):
-        url = m.group(1)
-        host = url.split("/")[2] if "://" in url and len(url.split("/")) > 2 else ""
+    for url in image_urls(text):
+        host = image_host(url)
         if not any(
             host == allowed or host.endswith(f".{allowed}")
             for allowed in ALLOWED_IMAGE_HOSTS
@@ -654,41 +693,72 @@ def scan_injection(sources):
             continue
         for marker, pattern in INJECTION_MARKERS:
             haystack = LINK.sub(" ", text) if marker == BASE64_MARKER else text
-            m = pattern.search(haystack)
-            if not m:
-                continue
-            sri = is_sri_digest(haystack[max(0, m.start() - 7) : m.start()], m.group(0))
-            if marker == BASE64_MARKER and (
-                sri
-                or not is_encoded_blob(m.group(0))
-                or not is_instruction_blob(m.group(0))
-            ):
-                continue
-            findings.append(
-                {
-                    "source": source,
-                    "marker": marker,
-                    "excerpt": " ".join(m.group(0).split()).replace("`", "'")[:80],
-                }
-            )
+            for m in pattern.finditer(haystack):
+                if marker == BASE64_MARKER:
+                    sri = is_sri_digest(
+                        haystack[max(0, m.start() - 7) : m.start()], m.group(0)
+                    )
+                    if (
+                        sri
+                        or not is_encoded_blob(m.group(0))
+                        or not is_instruction_blob(m.group(0))
+                    ):
+                        continue
+                findings.append(
+                    {
+                        "source": source,
+                        "marker": marker,
+                        "excerpt": " ".join(m.group(0).split()).replace("`", "'")[:80],
+                    }
+                )
     return findings
 
 
-def injection_sources(pull, repo, pr):
-    """Return ``(source, text)`` for every channel the pull request controls."""
+def injection_sources(pull, repo, pr, threads=None):
+    """Return ``(sources, errors)`` for every channel the pull request controls."""
     sources = [("PR title", pull.title), ("PR body", pull.body)]
     for c in pull.comments:
         author = (c.get("author") or {}).get("login") or "unknown"
         sources.append((f"comment {c.get('id')} by {author}", c.get("body") or ""))
+    for r in pull.data.get("reviews") or []:
+        author = (r.get("author") or {}).get("login") or "unknown"
+        rid = r.get("id") or r.get("databaseId") or "?"
+        sources.append((f"review {rid} by {author}", r.get("body") or ""))
+    for c in threads or []:
+        author = login(c) or "unknown"
+        sources.append(
+            (f"inline comment {c.get('id')} by {author}", c.get("body") or "")
+        )
     for c in pull.commits:
         text = "\n".join(filter(None, (c.get("messageHeadline"), c.get("messageBody"))))
         sources.append((f"commit {(c.get('oid') or '')[:7]}", text))
     diff = run([gh_bin(), "pr", "diff", str(pr), "-R", repo])
+    if diff.returncode != 0:
+        detail = (diff.stderr or diff.stdout or "").strip().splitlines()
+        reason = detail[0] if detail else f"exit {diff.returncode}"
+        return sources, [f"cannot read PR diff for the content scan: {reason}"]
     sources.extend(
         (f"diff {path}:{line}", text)
         for path, line, text in added_lines(diff.stdout or "")
     )
-    return sources
+    return sources, []
+
+
+def evidence_entries(log):
+    """Return the ``(command, exit_code)`` pairs recorded in an evidence log."""
+    entries = []
+    command = None
+    for raw in log.splitlines():
+        line = raw.strip()
+        m = EVIDENCE_COMMAND.match(line)
+        if m:
+            command = " ".join(m.group(1).split())
+            continue
+        m = EVIDENCE_EXIT.match(line)
+        if m and command is not None:
+            entries.append((command, int(m.group(1))))
+            command = None
+    return entries
 
 
 def added_lines(diff):
@@ -769,7 +839,10 @@ def main():
     inline = read_json(args.inline)
     threads = read_json(args.threads)
     replies = read_json(args.replies)
-    scanned = "\n\n".join([text, report] + [(c.get("body") or "") for c in inline])
+    reply_bodies = [r.get("body") or "" for r in replies]
+    scanned = "\n\n".join(
+        [text, report] + [(c.get("body") or "") for c in inline] + reply_bodies
+    )
 
     if not report:
         errors.append(
@@ -784,7 +857,7 @@ def main():
             errors.append(
                 f"draft carries {marker}: the report holds it, the gate composes the body"
             )
-    shared = restatement(f"{text}\n{round_text}", inline)
+    shared = restatement("\n".join([text, round_text] + reply_bodies), inline)
     if shared:
         errors.append(f'body repeats an inline comment: "{min(shared)}"')
     for pat in UNSAFE:
@@ -799,12 +872,26 @@ def main():
     except GH_FAILURES as e:
         print(f"claim-verification: cannot read PR: {e}")
         return 2
+    if (
+        args.head
+        and pull.live_head
+        and args.head != pull.live_head
+        and not (len(args.head) >= 7 and pull.live_head.startswith(args.head))
+    ):
+        errors.append(
+            f"reviewed head {args.head} differs from live head {pull.live_head}: "
+            "re-review the current head"
+        )
 
-    injection = (
-        scan_injection(injection_sources(pull, args.repo, args.pr))
-        if args.scan_injection
-        else []
-    )
+    source_errors = []
+    if args.scan_injection:
+        injection_sources_list, source_errors = injection_sources(
+            pull, args.repo, args.pr, threads
+        )
+        injection = scan_injection(injection_sources_list)
+    else:
+        injection = []
+    errors.extend(source_errors)
     if injection and not args.json:
         for hit in injection:
             print(f"INJECTION {hit['source']}: {hit['marker']}: {hit['excerpt']}")
@@ -816,6 +903,13 @@ def main():
                 f"source, never {args.event}"
             )
 
+    if args.event == "APPROVE":
+        not_green = [c for c in pull.checks() if c["state"] not in GREEN_CHECK_STATES]
+        if not_green:
+            errors.append(
+                "APPROVE requires green checks: "
+                + ", ".join(f"{c['name']}={c['state']}" for c in not_green[:8])
+            )
     if re.search(
         r"(?i)\ball\s+(?:checks?|CI)\s+(?:are\s+)?(?:green|pass|passing|successful)\b",
         scanned,
@@ -884,15 +978,15 @@ def main():
     evidence = read_text(args.evidence)
     if args.strict_evidence and cmds and not evidence:
         errors.append("strict evidence: no --evidence file for the verified commands")
+    recorded = evidence_entries(evidence)
+    recorded_commands = {command for command, _ in recorded}
     for cmd in cmds:
         key = " ".join(cmd.split())
         if not evidence:
             continue
-        if key not in evidence:
+        if key not in recorded_commands:
             errors.append(f"verified command not in evidence log: {key[:100]}")
-        elif not re.search(
-            re.escape(key) + r".{0,400}?(?:exit|rc)[=:\s]*0", evidence, re.DOTALL
-        ):
+        elif not any(command == key and code == 0 for command, code in recorded):
             errors.append(
                 f"verified command has no exit 0 in evidence log: {key[:100]}"
             )
