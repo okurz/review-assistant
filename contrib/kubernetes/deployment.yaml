@@ -30,6 +30,21 @@ spec:
         - name: review-bot
           image: ghcr.io/okurz/review-bot:sha-REPLACE_ME
           imagePullPolicy: IfNotPresent
+          args:
+            - -R
+            - openSUSE/Mojo-IOLoop-ReadWriteProcess
+            - -R
+            - openSUSE/qem-bot
+            - -R
+            - openSUSE/backlogger
+            - -R
+            - openSUSE/qem-dashboard
+            - -R
+            - openSUSE/git-sha-verify
+            - -R
+            - openSUSE/mtui
+            - -R
+            - okurz/sd-ticket-escalator
           env:
             - name: HOME
               value: /home/reviewbot
