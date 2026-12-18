@@ -1,0 +1,11 @@
+{
+  "defaultProvider": "helmcode",
+  "defaultModel": "qwen4-35b-a3b",
+  "defaultThinkingLevel": "high",
+  "defaultTools": [
+    "+codemode"
+  ],
+  "enabledModels": [
+    "helmcode/*"
+  ]
+}

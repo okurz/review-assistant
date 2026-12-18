@@ -26,9 +26,10 @@ of a first-time contributor in an allowlisted repository (``APPROVAL_REPOS``) an
 after.
 The runner defaults to ``pi --no-mcp -p "/review-as-bot <url> --post"``; ``--runner opencode`` uses
 ``opencode run --command review-as-bot`` instead. The nested runner gets an allowlisted environment
-instead of the caller's. Posting is the default; ``--dry-run``
-prints each draft instead and leaves ``REVIEW_BOT_POST`` unset so the as-bot wrappers refuse
-writes. ``--watch --interval N`` repeats the cycle and gives each cycle
+instead of the caller's. GitHub calls use ``gh-as-bot`` locally; setting ``REVIEW_BOT_GH=gh`` makes
+the deployment use ``gh`` directly with the bot account's native config. Posting is the default;
+``--dry-run`` prints each draft instead and leaves ``REVIEW_BOT_POST`` unset so the as-bot wrappers
+refuse writes. ``--watch --interval N`` repeats the cycle and gives each cycle
 its own log directory; ``--shard i/n`` restricts a batch to one residue class of PR numbers so
 parallel batches cannot pick the same PR. A session that leaves a new dirty path or a worktree
 behind fails its PR. The ledger records the outcome of every session, and the quota counts only the
@@ -58,7 +59,9 @@ from pathlib import Path
 from typing import Any, TextIO
 
 BOT_FALLBACK = "os-autoinst-review"
+GH_COMMAND_ENV = "REVIEW_BOT_GH"
 GH_AS_BOT_ENV = "REVIEW_BOT_GH_AS_BOT"
+GH_READ_CONFIG_ENV = "REVIEW_BOT_GH_READ_CONFIG_DIR"
 DEFAULT_ROOTS = (Path.home() / "local" / "os-autoinst",)
 DEFAULT_CACHE = Path.home() / ".cache" / "review-bot"
 WORKTREE_ROOT = Path(tempfile.gettempdir())
@@ -83,6 +86,8 @@ RUNNER_ENV_ALLOWLIST = (
     "PI_MODEL",
     "PI_REASONING_LEVEL",
     "PI_OFFLINE",
+    "REVIEW_BOT_GH",
+    "REVIEW_BOT_GH_READ_CONFIG_DIR",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
@@ -316,11 +321,20 @@ def state_from_reviews(head: str, bot: list[tuple[str, str]]) -> PrState:
     )
 
 
-def gh_as_bot() -> str:
-    """Return the bot shim to exec: the env override, else the one this repository ships."""
-    return os.environ.get(GH_AS_BOT_ENV) or str(
-        Path(__file__).resolve().parent / "gh-as-bot"
-    )
+def gh_command() -> str:
+    """Return the GitHub CLI to exec.
+
+    Local installs use the ``gh-as-bot`` shim (env override or sibling), while the bot deployment
+    sets ``REVIEW_BOT_GH=gh`` and authenticates ``gh`` directly as the bot account.
+    """
+    if direct := os.environ.get(GH_COMMAND_ENV):
+        return direct
+    if override := os.environ.get(GH_AS_BOT_ENV):
+        return override
+    sibling = Path(__file__).resolve().parent / "gh-as-bot"
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("gh-as-bot") or "gh"
 
 
 def run(
@@ -334,7 +348,7 @@ def run(
 
 def bot_login() -> str:
     """Return the review bot login, falling back to the known identity."""
-    res = run([gh_as_bot(), "api", "user", "--jq", ".login"])
+    res = run([gh_command(), "api", "user", "--jq", ".login"])
     return (
         res.stdout.strip()
         if res.returncode == 0 and res.stdout.strip()
@@ -447,7 +461,7 @@ def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
     token cannot read, while the sample path reviews its PRs whatever their draft state.
     """
     fields = "number,title,author,isDraft,createdAt,updatedAt,headRefOid,additions,deletions,reviews,comments,commits"
-    res = run([gh_as_bot(), "pr", "view", str(number), "-R", repo, "--json", fields])
+    res = run([gh_command(), "pr", "view", str(number), "-R", repo, "--json", fields])
     if res.returncode != 0:
         msg = f"cannot read {repo}#{number}: {res.stderr.strip()}"
         raise RuntimeError(msg)
@@ -479,7 +493,7 @@ def fetch_census(owners: list[str], repos: list[str], login: str) -> list[PrFact
         while True:
             res = run(
                 [
-                    gh_as_bot(),
+                    gh_command(),
                     "api",
                     "graphql",
                     "-f",
@@ -609,7 +623,7 @@ def pr_state(cand: Candidate, login: str) -> PrState:
     """Read the head sha and the bot's reviews of one PR."""
     view = run(
         [
-            gh_as_bot(),
+            gh_command(),
             "pr",
             "view",
             str(cand.number),
@@ -627,7 +641,7 @@ def pr_state(cand: Candidate, login: str) -> PrState:
     head = view.stdout.strip()
     reviews = run(
         [
-            gh_as_bot(),
+            gh_command(),
             "api",
             "--paginate",
             f"repos/{cand.repo}/pulls/{cand.number}/reviews?per_page=100",
@@ -657,7 +671,7 @@ PENDING_RUN_STATES = frozenset(
 def head_runs(repo: str, head: str) -> list[dict[str, Any]]:
     """Return the workflow runs of one head commit; an unreadable answer counts as none."""
     res = run(
-        [gh_as_bot(), "api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"]
+        [gh_command(), "api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"]
     )
     if res.returncode != 0:
         return []
@@ -1447,7 +1461,7 @@ def reply_args(cand: Candidate, reply: dict[str, Any]) -> list[str]:
     """
     if reply.get("comment"):
         return [
-            gh_as_bot(),
+            gh_command(),
             "api",
             "-X",
             "PATCH",
@@ -1456,7 +1470,7 @@ def reply_args(cand: Candidate, reply: dict[str, Any]) -> list[str]:
             f"body={reply.get('body') or ''}",
         ]
     return [
-        gh_as_bot(),
+        gh_command(),
         "api",
         "-X",
         "POST",
@@ -1471,7 +1485,7 @@ def review_payload(
 ) -> list[str]:
     """Return the one API call that posts a review together with its inline comments."""
     args = [
-        gh_as_bot(),
+        gh_command(),
         "api",
         "-X",
         "POST",
@@ -1498,7 +1512,7 @@ def reply_landed(cand: Candidate, reply: dict[str, Any]) -> bool:
     if reply.get("comment"):
         res = run(
             [
-                gh_as_bot(),
+                gh_command(),
                 "api",
                 f"repos/{cand.repo}/pulls/comments/{reply.get('comment')}",
                 "--jq",
@@ -1508,7 +1522,7 @@ def reply_landed(cand: Candidate, reply: dict[str, Any]) -> bool:
         return res.returncode == 0 and bool(res.stdout.strip())
     res = run(
         [
-            gh_as_bot(),
+            gh_command(),
             "api",
             f"repos/{cand.repo}/pulls/{cand.number}/comments/{reply.get('id')}/replies",
             "--jq",
@@ -1701,7 +1715,7 @@ def approve_held_runs(facts: PrFacts, *, verdict: str, dry_run: bool) -> list[in
     for run_id in held_run_ids(facts.repo, facts.head):
         res = run(
             [
-                gh_as_bot(),
+                gh_command(),
                 "api",
                 f"repos/{facts.repo}/actions/runs/{run_id}/approve",
                 "-X",

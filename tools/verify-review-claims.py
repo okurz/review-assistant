@@ -104,7 +104,12 @@ GH_FAILURES = (RuntimeError, ValueError, KeyError, TypeError, AttributeError, OS
 
 
 def gh_bin():
-    return shutil.which("gh-as-bot") or shutil.which("gh") or "gh"
+    return (
+        os.environ.get("REVIEW_BOT_GH")
+        or shutil.which("gh-as-bot")
+        or shutil.which("gh")
+        or "gh"
+    )
 
 
 def run(cmd, cwd=None):

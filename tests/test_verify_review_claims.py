@@ -172,6 +172,12 @@ def gate(tmp_path, monkeypatch, capsys):
     return Gate(module, tmp_path, monkeypatch, capsys)
 
 
+def test_gh_bin_honors_direct_env(gate, monkeypatch):
+    monkeypatch.setenv("REVIEW_BOT_GH", "/opt/bin/gh")
+
+    assert gate.module.gh_bin() == "/opt/bin/gh"
+
+
 def test_composes_one_liner_findings_and_collapsed_report(gate):
     report = REPORT.replace("Basis:", "Round: re-review after the fixup commit\nBasis:")
     threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]

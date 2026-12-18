@@ -57,6 +57,14 @@ config alone reads broken links.
 `gh-as-bot` and `glab-as-bot` stay in [`okurz/scripts`](https://github.com/okurz/scripts): they
 carry the credentials. Tokens, model routes and `~/.cache/review-bot` stay on the host.
 
+## Deployment
+
+The container image and Kubernetes manifests run today's loop without the
+operator's host: `Containerfile`, `contrib/pi/`, `contrib/kubernetes/` and
+`doc/deployment.md`. Local installs keep the documented `gh-as-bot` wrappers;
+the deployment configures the bot account directly (`REVIEW_BOT_GH=gh`) and
+keeps the write config out of the sandbox.
+
 ## Test
 
 ```sh

@@ -1,0 +1,122 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: review-assistant
+  labels:
+    app.kubernetes.io/name: review-assistant
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: review-assistant
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: review-assistant
+    spec:
+      terminationGracePeriodSeconds: 300
+      serviceAccountName: review-assistant
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: review-bot
+          image: ghcr.io/okurz/review-bot:sha-REPLACE_ME
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOME
+              value: /home/reviewbot
+            - name: TMPDIR
+              value: /tmp
+            - name: REVIEW_BOT_GH
+              value: gh
+            - name: REVIEW_BOT_GH_READ_CONFIG_DIR
+              value: /home/reviewbot/.config/gh-read
+            - name: GH_CONFIG_DIR
+              value: /home/reviewbot/.config/gh-write
+            - name: REVIEW_LOOP_RUNNER
+              value: bwrap
+            - name: REVIEW_LOOP_MODEL
+              value: qwen4-35b-a3b
+            - name: REVIEW_LOOP_SHARDS
+              value: "3"
+            - name: REVIEW_LOOP_DRY_RUN
+              value: "0"
+            - name: REVIEW_LOOP_HEARTBEAT
+              value: /tmp/heartbeat
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test $(($(date +%s) - $(stat -c %Y /tmp/heartbeat))) -lt 300
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test $(($(date +%s) - $(stat -c %Y /tmp/heartbeat))) -lt 300
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: state
+              mountPath: /home/reviewbot/.cache/review-bot
+            - name: tmp
+              mountPath: /tmp
+            - name: work
+              mountPath: /var/tmp/review-bot
+            - name: secrets
+              mountPath: /home/reviewbot/.config/gh-read/hosts.yml
+              subPath: gh-read-hosts.yml
+              readOnly: true
+            - name: secrets
+              mountPath: /home/reviewbot/.config/gh-write/hosts.yml
+              subPath: gh-write-hosts.yml
+              readOnly: true
+            - name: secrets
+              mountPath: /home/reviewbot/.secrets/helmcode_api_key
+              subPath: helmcode_api_key
+              readOnly: true
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: review-bot-state
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: work
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: secrets
+          secret:
+            secretName: review-bot-secrets
+            defaultMode: 0440
+            items:
+              - key: gh-read-hosts.yml
+                path: gh-read-hosts.yml
+              - key: gh-write-hosts.yml
+                path: gh-write-hosts.yml
+              - key: helmcode_api_key
+                path: helmcode_api_key

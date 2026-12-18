@@ -349,6 +349,64 @@ def test_main_refuses_without_the_read_token(sut, tmp_path, sandbox_dirs, capsys
     assert "read token missing" in capsys.readouterr().err
 
 
+def test_main_uses_direct_gh_read_config_without_read_token(
+    sut, tmp_path, sandbox_dirs, capsys, monkeypatch
+):
+    home, worktree = sandbox_dirs
+    sut.read_token_path(home).unlink()
+    read_config = home / ".config" / "gh-read"
+    read_config.mkdir(parents=True)
+    (read_config / "hosts.yml").write_text(
+        "github.com:\n    oauth_token: bot-read-token\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("REVIEW_BOT_GH", "gh")
+    out = tmp_path / "out"
+    code = sut.main([
+        "--print-argv",
+        "--home",
+        str(home),
+        "--out",
+        str(out),
+        "--worktree",
+        str(worktree),
+        "--checkout",
+        str(tmp_path),
+        "--",
+        "pi",
+        "-p",
+        "x",
+    ])
+    assert code == 0
+    argv = shlex.split(capsys.readouterr().out)
+    pairs = {argv[i + 1]: argv[i + 2] for i, arg in enumerate(argv) if arg == "--setenv"}
+    assert pairs["GH_CONFIG_DIR"] == str(out / "gh-config")
+    assert "GH_AS_BOT_MODE" not in pairs
+    assert str(sut.read_token_path(home)) not in argv
+    copied = (out / "gh-config" / "hosts.yml").read_text(encoding="utf-8")
+    assert copied == "github.com:\n    oauth_token: bot-read-token\n"
+
+
+def test_main_refuses_when_direct_gh_config_is_missing(
+    sut, tmp_path, sandbox_dirs, capsys, monkeypatch
+):
+    home, worktree = sandbox_dirs
+    monkeypatch.setenv("REVIEW_BOT_GH", "gh")
+    code = sut.main([
+        "--home",
+        str(home),
+        "--out",
+        str(tmp_path),
+        "--worktree",
+        str(worktree),
+        "--checkout",
+        str(tmp_path),
+        "--",
+        "pi",
+    ])
+    assert code == 2
+    assert "gh read config missing" in capsys.readouterr().err
+
+
 def test_main_wraps_the_sandbox_in_a_user_scope(sut, tmp_path, sandbox_dirs, mocker):
     home, worktree = sandbox_dirs
     mocker.patch.object(sut, "user_scope_available", return_value=True)

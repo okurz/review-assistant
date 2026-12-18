@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: review-bot-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: REPLACE_ME
+  resources:
+    requests:
+      storage: 2Gi

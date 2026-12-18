@@ -37,7 +37,16 @@ shards="${REVIEW_LOOP_SHARDS:-3}"
 pidfile="${REVIEW_LOOP_PIDFILE:-/tmp/slice.pid}"
 log="${REVIEW_LOOP_LOG:-${HOME}/.cache/review-bot/cycle.log}"
 log_dir=/var/tmp/review-bot
+runner="${REVIEW_LOOP_RUNNER:-pi}"
+model="${REVIEW_LOOP_MODEL:-qwen4-35b-a3b}"
+dry_run_args=()
+[ "${REVIEW_LOOP_DRY_RUN:-0}" = "1" ] && dry_run_args+=(--dry-run)
+heartbeat="${REVIEW_LOOP_HEARTBEAT:-}"
 mkdir -p "$(dirname "$log")" "$log_dir"
+[ -n "$heartbeat" ] && mkdir -p "$(dirname "$heartbeat")"
+touch_heartbeat() {
+    [ -n "$heartbeat" ] && touch "$heartbeat"
+}
 
 # The shim retries a census page that GitHub answered with a transient 5xx (plan 011 T1) without
 # editing review-bot-batch: it only touches read-only `api graphql` calls and mutations pass through.
@@ -99,11 +108,15 @@ launch() {
     for r in "${repos[@]}"; do repo_args+=(-R "$r"); done
     # One lock per shard, held for the life of the batch: even a manual start cannot duplicate a
     # shard, which is what makes two batches review the same pull request.
-    setsid nohup env PATH="${shim}:${PATH}" REVIEW_BOT_GH_AS_BOT="${shim}/gh-as-bot" timeout -s TERM 7200 \
+    env_args=(PATH="${PATH}")
+    if [ -d "$shim" ]; then
+        env_args=(PATH="${shim}:${PATH}" REVIEW_BOT_GH_AS_BOT="${shim}/gh-as-bot")
+    fi
+    setsid nohup env "${env_args[@]}" timeout -s TERM 7200 \
         flock -n "${pidfile}.${n}.lock" \
         review-bot-batch --owner os-autoinst "${repo_args[@]}" \
-        --shard "${n}/${shards}" --limit 10 --runner pi --model qwen4-35b-a3b \
-        --timeout 1200 --watch --log-dir "$log_dir" >> "$log" 2>&1 &
+        --shard "${n}/${shards}" --limit 10 --runner "$runner" --model "$model" \
+        "${dry_run_args[@]}" --timeout 1200 --watch --log-dir "$log_dir" >> "$log" 2>&1 &
     echo $! > "${pidfile}.${n}"
     mine[$n]=$!
 }
@@ -140,10 +153,15 @@ started=$(date +%H:%M)
 launches=0
 replaced=0
 
+touch_heartbeat
 while [ -z "$deadline" ] || [ "$(date +%s)" -lt "$deadline" ]; do
+    touch_heartbeat
     if note=$(quota_state); then
         echo "quota-blocked at $(date +%H:%M) (${note}), idling 1200s"
-        nap 1200
+        for _ in $(seq 1 20); do
+            touch_heartbeat
+            nap 60
+        done
         continue
     fi
     for n in $(seq 1 "$shards"); do

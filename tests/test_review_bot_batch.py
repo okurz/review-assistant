@@ -38,16 +38,29 @@ def gh_as_bot_stub(tmp_path, monkeypatch):
     return stub
 
 
-def test_gh_as_bot_prefers_the_env_override(sut, monkeypatch):
+def test_gh_command_prefers_direct_gh_env(sut, monkeypatch):
+    monkeypatch.setenv("REVIEW_BOT_GH", "gh")
     monkeypatch.setenv("REVIEW_BOT_GH_AS_BOT", "/opt/gh-as-bot")
 
-    assert sut.gh_as_bot() == "/opt/gh-as-bot"
+    assert sut.gh_command() == "gh"
 
 
-def test_gh_as_bot_falls_back_to_the_shim_beside_the_batch(sut, monkeypatch):
+def test_gh_command_prefers_the_wrapper_env_override(sut, monkeypatch):
+    monkeypatch.delenv("REVIEW_BOT_GH", raising=False)
+    monkeypatch.setenv("REVIEW_BOT_GH_AS_BOT", "/opt/gh-as-bot")
+
+    assert sut.gh_command() == "/opt/gh-as-bot"
+
+
+def test_gh_command_falls_back_to_gh_without_the_wrapper(sut, monkeypatch, tmp_path):
+    monkeypatch.delenv("REVIEW_BOT_GH", raising=False)
     monkeypatch.delenv("REVIEW_BOT_GH_AS_BOT", raising=False)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setattr(sut, "__file__", str(elsewhere / "review-bot-batch"))
+    monkeypatch.setattr(sut.shutil, "which", lambda _name: None)
 
-    assert sut.gh_as_bot() == str(Path(sut.__file__).resolve().parent / "gh-as-bot")
+    assert sut.gh_command() == "gh"
 
 
 def make_candidate(
@@ -249,7 +262,7 @@ def test_census_pages_until_the_scope_is_exhausted(sut, mocker):
     got = sut.fetch_census(["os-autoinst"], [], "os-autoinst-review")
     assert [facts.number for facts in got] == [7779]
     assert run.call_count == 2
-    assert run.call_args_list[0].args[0][:3] == [sut.gh_as_bot(), "api", "graphql"]
+    assert run.call_args_list[0].args[0][:3] == [sut.gh_command(), "api", "graphql"]
     assert any(arg.startswith("cursor=") for arg in run.call_args_list[1].args[0])
 
 
@@ -2246,7 +2259,7 @@ def test_reply_args_address_the_thread(sut):
     args = sut.reply_args(
         make_candidate(sut, number=7), {"id": 5, "body": "Still open."}
     )
-    assert args[:4] == [sut.gh_as_bot(), "api", "-X", "POST"]
+    assert args[:4] == [sut.gh_command(), "api", "-X", "POST"]
     assert args[4] == "repos/os-autoinst/openQA/pulls/7/comments/5/replies"
     assert args[5:] == ["-f", "body=Still open."]
 
@@ -2255,7 +2268,7 @@ def test_reply_args_edit_the_bots_own_comment(sut):
     args = sut.reply_args(
         make_candidate(sut, number=7), {"id": 5, "comment": 99, "body": "Still open."}
     )
-    assert args[:4] == [sut.gh_as_bot(), "api", "-X", "PATCH"]
+    assert args[:4] == [sut.gh_command(), "api", "-X", "PATCH"]
     assert args[4] == "repos/os-autoinst/openQA/pulls/comments/99"
     assert args[5:] == ["-f", "body=Still open."]
 
@@ -2280,7 +2293,7 @@ def test_review_payload_carries_the_inline_comments(sut):
         ({"path": "t/01.t", "line": 3, "body": "inline"},),
     )
     assert payload[:5] == [
-        sut.gh_as_bot(),
+        sut.gh_command(),
         "api",
         "-X",
         "POST",
@@ -2643,7 +2656,7 @@ def test_facts_for_pr_reads_one_pull_request(sut, fake_subprocess):
         ],
         "commits": [{"committedDate": "2026-11-01T12:00:00Z"}],
     }
-    fake_subprocess.on([sut.gh_as_bot(), "pr", "view"], stdout=json.dumps(view))
+    fake_subprocess.on([sut.gh_command(), "pr", "view"], stdout=json.dumps(view))
     facts = sut.facts_for_pr("os-autoinst/openQA", 7, "os-autoinst-review")
     assert facts.number == 7
     assert facts.head == "abc1234"
@@ -2654,7 +2667,7 @@ def test_facts_for_pr_reads_one_pull_request(sut, fake_subprocess):
 
 def test_facts_for_pr_reports_a_read_failure(sut, fake_subprocess):
     fake_subprocess.on(
-        [sut.gh_as_bot(), "pr", "view"], stderr="not found", returncode=1
+        [sut.gh_command(), "pr", "view"], stderr="not found", returncode=1
     )
     with pytest.raises(
         RuntimeError, match="cannot read os-autoinst/openQA#7: not found"
@@ -3059,13 +3072,13 @@ def test_run_returns_the_completed_process(sut, fake_subprocess):
 
 
 def test_bot_login_reads_the_identity_from_gh(sut, fake_subprocess):
-    fake_subprocess.on([sut.gh_as_bot()], stdout=" os-autoinst-review \n")
+    fake_subprocess.on([sut.gh_command()], stdout=" os-autoinst-review \n")
 
     assert sut.bot_login() == "os-autoinst-review"
 
 
 def test_bot_login_falls_back_when_gh_fails(sut, fake_subprocess):
-    fake_subprocess.on([sut.gh_as_bot()], returncode=1)
+    fake_subprocess.on([sut.gh_command()], returncode=1)
 
     assert sut.bot_login() == sut.BOT_FALLBACK
 
@@ -3366,6 +3379,18 @@ def test_runner_env_keeps_the_shell_and_model_settings(sut, monkeypatch, tmp_pat
     assert env["PI_MODEL"] == "kept-PI_MODEL"
     assert env["HTTPS_PROXY"] == "kept-HTTPS_PROXY"
     assert "TMPDIR" not in env
+
+
+def test_runner_env_passes_direct_gh_selection_but_not_the_write_config(
+    sut, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("REVIEW_BOT_GH", "gh")
+    monkeypatch.setenv("REVIEW_BOT_GH_READ_CONFIG_DIR", "/etc/gh-read")
+    monkeypatch.setenv("GH_CONFIG_DIR", "/etc/gh-write")
+    env = sut.runner_env(dry_run=True, out_dir=tmp_path)
+    assert env["REVIEW_BOT_GH"] == "gh"
+    assert env["REVIEW_BOT_GH_READ_CONFIG_DIR"] == "/etc/gh-read"
+    assert "GH_CONFIG_DIR" not in env
 
 
 def test_run_review_points_the_report_at_the_log_dir(sut, tmp_path, mocker):
@@ -3870,14 +3895,14 @@ def test_approve_held_runs_calls_the_approve_endpoint_for_each_held_run(sut, moc
     calls = [call.args[0] for call in run.call_args_list]
     assert calls == [
         [
-            sut.gh_as_bot(),
+            sut.gh_command(),
             "api",
             "repos/openSUSE/qem-bot/actions/runs/11/approve",
             "-X",
             "POST",
         ],
         [
-            sut.gh_as_bot(),
+            sut.gh_command(),
             "api",
             "repos/openSUSE/qem-bot/actions/runs/12/approve",
             "-X",

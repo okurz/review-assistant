@@ -24,6 +24,8 @@ from pathlib import Path
 SYSTEM_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64")
 MASKED_TMPFS = ("/run", "/var/run", "/tmp", "/var/tmp", "/media", "/mnt")
 ENV_PASSTHROUGH = ("LANG", "TERM", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
+GH_COMMAND_ENV = "REVIEW_BOT_GH"
+GH_READ_CONFIG_ENV = "REVIEW_BOT_GH_READ_CONFIG_DIR"
 LITERAL_CREDENTIAL_KEYS = ("key", "apiKey", "api_key", "token", "secret")
 AGENT_CONFIG_FILES = ("settings.json", "models.json", "models-store.json")
 AGENT_LINKED = ("AGENTS.md", "APPEND_SYSTEM.md", "prompts", "skills", "extensions")
@@ -134,17 +136,22 @@ def prepare_agent_dir(out: Path, home: Path) -> Path:
     return agent
 
 
-def sandbox_env(out: Path, agent: Path, home: Path) -> dict[str, str]:
+def sandbox_env(
+    out: Path, agent: Path, home: Path, gh_config: Path | None = None
+) -> dict[str, str]:
     """Return the whole environment the session gets: no inheritance, no credentials."""
     env = {
         "PATH": sandbox_path(home),
         "HOME": str(home),
         "TMPDIR": "/tmp",
-        "GH_AS_BOT_MODE": "read",
         "PI_CODING_AGENT_DIR": str(agent),
         "PI_CODING_AGENT_SESSION_DIR": str(out / "sessions"),
         "REVIEW_BOT_HANDOVER": str(out),
     }
+    if gh_config is None:
+        env["GH_AS_BOT_MODE"] = "read"
+    else:
+        env["GH_CONFIG_DIR"] = str(gh_config)
     for name in ENV_PASSTHROUGH:
         value = os.environ.get(name)
         if value:
@@ -157,6 +164,25 @@ def read_token_path(home: Path) -> Path:
     return home / ".config" / "review-assistant" / "read-token"
 
 
+def direct_gh_config(home: Path) -> Path | None:
+    """Return the direct-gh read config directory when ``REVIEW_BOT_GH`` selects direct mode."""
+    if not os.environ.get(GH_COMMAND_ENV):
+        return None
+    configured = os.environ.get(GH_READ_CONFIG_ENV)
+    return Path(configured).expanduser() if configured else home / ".config" / "gh-read"
+
+
+def prepare_gh_config(out: Path, source: Path) -> Path:
+    """Copy only the read-only bot gh config into the writable per-run payload."""
+    target = out / "gh-config"
+    target.mkdir(parents=True, exist_ok=True)
+    target.chmod(0o700)
+    hosts = source / "hosts.yml"
+    (target / "hosts.yml").write_text(hosts.read_text(encoding="utf-8"), encoding="utf-8")
+    (target / "hosts.yml").chmod(0o600)
+    return target
+
+
 def build_argv(
     *,
     home: Path,
@@ -166,6 +192,7 @@ def build_argv(
     worktree: Path,
     route: str,
     command: list[str],
+    gh_config: Path | None = None,
 ) -> list[str]:
     """Build the bwrap argv for one session: the bind list, the masks, the env and the namespace."""
     git_dir = git_common_dir(checkout)
@@ -205,8 +232,9 @@ def build_argv(
     ):
         if path.exists():
             argv += ["--ro-bind", str(path), str(path)]
-    read_token = read_token_path(home)
-    argv += ["--ro-bind", str(read_token), str(read_token)]
+    if gh_config is None:
+        read_token = read_token_path(home)
+        argv += ["--ro-bind", str(read_token), str(read_token)]
     for key in route_key_files(route, agent):
         argv += ["--ro-bind", str(key), str(key)]
     argv += [
@@ -223,7 +251,7 @@ def build_argv(
         str(out),
         str(out),
     ]
-    for name, value in sandbox_env(out, agent, home).items():
+    for name, value in sandbox_env(out, agent, home, gh_config=gh_config).items():
         argv += ["--setenv", name, value]
     return [*argv, "--chdir", str(worktree), *command]
 
@@ -250,12 +278,18 @@ def main(argv: list[str] | None = None) -> int:
         print("review-sandbox-argv: no command to run", file=sys.stderr)
         return 2
     home = args.home.expanduser()
-    read_token = read_token_path(home)
-    if not read_token.is_file():
-        print(f"review-sandbox-argv: read token missing: {read_token}", file=sys.stderr)
+    gh_read = direct_gh_config(home)
+    if gh_read is None:
+        read_token = read_token_path(home)
+        if not read_token.is_file():
+            print(f"review-sandbox-argv: read token missing: {read_token}", file=sys.stderr)
+            return 2
+    elif not (gh_read / "hosts.yml").is_file():
+        print(f"review-sandbox-argv: gh read config missing: {gh_read / 'hosts.yml'}", file=sys.stderr)
         return 2
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "sessions").mkdir(exist_ok=True)
+    gh_config = prepare_gh_config(args.out, gh_read) if gh_read is not None else None
     sandboxed = build_argv(
         home=home,
         out=args.out,
@@ -264,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
         worktree=args.worktree,
         route=args.route,
         command=command,
+        gh_config=gh_config,
     )
     if args.print_argv:
         print(shlex.join(sandboxed))
