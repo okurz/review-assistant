@@ -102,6 +102,7 @@ RUNNER_ENV_ALLOWLIST = (
 DEFAULT_INTERVAL = 300.0
 CENSUS_CACHE = "census.json"
 CENSUS_CACHE_LOCK = "census.lock"
+CENSUS_FAILURE = "census.failure"
 CENSUS_CACHE_VERSION = 1
 CENSUS_CACHE_TTL_S = 300.0
 CENSUS_CACHE_STALE_S = 1800.0
@@ -310,6 +311,7 @@ class GhReadResult:
     stdout: str
     stderr: str
     headers: dict[str, str]
+    status: int = 0
 
 
 def still_blocked(bot: list[tuple[str, str]]) -> bool:
@@ -381,27 +383,32 @@ def as_text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-def split_include_output(output: str) -> tuple[dict[str, str], str]:
-    """Split ``gh api --include`` output into lowercase headers and the response body."""
+def split_include_output(output: str) -> tuple[int, dict[str, str], str]:
+    """Split ``gh api --include`` output into status, lowercase headers and body."""
     normalized = output.replace("\r\n", "\n")
     if not normalized.startswith("HTTP/"):
-        return {}, output
+        return 0, {}, output
     head, separator, body = normalized.partition("\n\n")
     if not separator:
-        return {}, output
+        return 0, {}, output
+    status = 0
+    lines = head.splitlines()
+    match = re.search(r"\b(\d{3})\b", lines[0] if lines else "")
+    if match:
+        status = int(match.group(1))
     headers: dict[str, str] = {}
-    for line in head.splitlines()[1:]:
+    for line in lines[1:]:
         if ":" in line:
             name, _, value = line.partition(":")
             headers[name.strip().lower()] = value.strip()
-    return headers, body
+    return status, headers, body
 
 
 def retry_after_seconds(headers: dict[str, str], stderr: str = "") -> float | None:
     """Parse a Retry-After header, numeric or HTTP-date, from headers or raw stderr."""
     value = headers.get("retry-after", "")
     if not value:
-        match = re.search(r"(?im)^\s*retry-after:\s*(\S+)\s*$", stderr or "")
+        match = re.search(r"(?im)^\s*retry-after:\s*(.+?)\s*$", stderr or "")
         value = match.group(1) if match else ""
     if not value:
         return None
@@ -414,7 +421,8 @@ def retry_after_seconds(headers: dict[str, str], stderr: str = "") -> float | No
             return None
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
-        return max(0.0, (moment - datetime.now(UTC)).total_seconds())
+        now = datetime.fromtimestamp(current_epoch(), UTC)
+        return max(0.0, (moment - now).total_seconds())
 
 
 def failure_kind(result: GhReadResult) -> str:
@@ -422,8 +430,15 @@ def failure_kind(result: GhReadResult) -> str:
     if result.returncode == 0:
         return ""
     combined = f"{result.stderr}\n{result.stdout}".lower()
+    if 500 <= result.status < 600 or re.search(
+        r"http 5\d\d|bad gateway|gateway timeout|service unavailable|unexpected end of json input",
+        combined,
+    ):
+        return "transient"
     if (
-        any(
+        result.status == 429
+        or "http 429" in combined
+        or any(
             pattern in combined
             for pattern in (
                 "api rate limit already exceeded",
@@ -437,11 +452,6 @@ def failure_kind(result: GhReadResult) -> str:
         or result.headers.get("x-ratelimit-remaining") == "0"
     ):
         return "rate_limit"
-    if re.search(
-        r"http 5\d\d|bad gateway|gateway timeout|service unavailable|unexpected end of json input",
-        combined,
-    ):
-        return "transient"
     return ""
 
 
@@ -467,16 +477,16 @@ def read_with_retry(
     waited_for_rate_limit = False
     while True:
         raw = run(cmd)
-        headers, body = (
-            split_include_output(as_text(raw.stdout))
-            if include_headers
-            else ({}, as_text(raw.stdout))
-        )
+        if include_headers:
+            status, headers, body = split_include_output(as_text(raw.stdout))
+        else:
+            status, headers, body = 0, {}, as_text(raw.stdout)
         result = GhReadResult(
             returncode=int(getattr(raw, "returncode", 0) or 0),
             stdout=body,
             stderr=as_text(getattr(raw, "stderr", "")),
             headers=headers,
+            status=status,
         )
         if result.returncode == 0:
             if waited_for_rate_limit:
@@ -657,7 +667,9 @@ def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
     token cannot read, while the sample path reviews its PRs whatever their draft state.
     """
     fields = "number,title,author,isDraft,createdAt,updatedAt,headRefOid,additions,deletions,reviews,comments,commits"
-    res = gh_read(["pr", "view", str(number), "-R", repo, "--json", fields])
+    res = gh_read(
+        ["pr", "view", str(number), "-R", repo, "--json", fields], resource="graphql"
+    )
     if res.returncode != 0:
         msg = f"cannot read {repo}#{number}: {res.stderr.strip()}"
         raise RuntimeError(msg)
@@ -779,7 +791,13 @@ def parse_facts_record(record: Any) -> PrFacts:
     if missing:
         msg = f"census cache record is missing {', '.join(missing)}"
         raise ValueError(msg)
-    if not isinstance(record["repo"], str) or not isinstance(record["number"], int):
+    number = record["number"]
+    if (
+        not isinstance(record["repo"], str)
+        or not isinstance(number, int)
+        or isinstance(number, bool)
+        or number <= 0
+    ):
         msg = "census cache record has an invalid repository or number"
         raise TypeError(msg)
     reviewers = record["requested_reviewers"]
@@ -794,6 +812,16 @@ def parse_facts_record(record: Any) -> PrFacts:
     ):
         msg = "census cache record has invalid bot_reviews"
         raise ValueError(msg)
+    for item in reviews:
+        if not all(
+            isinstance(item.get(key), str)
+            for key in ("state", "commit", "submitted_at")
+        ):
+            msg = "census cache record has a non-string review field"
+            raise TypeError(msg)
+        if item["state"] not in REVIEW_STATES:
+            msg = "census cache record has an unknown review state"
+            raise ValueError(msg)
     for name in (
         "title",
         "author",
@@ -808,7 +836,8 @@ def parse_facts_record(record: Any) -> PrFacts:
             msg = f"census cache record has invalid {name}"
             raise TypeError(msg)
     for name in ("human_reviewers", "additions", "deletions"):
-        if not isinstance(record[name], int):
+        value = record[name]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             msg = f"census cache record has invalid {name}"
             raise TypeError(msg)
     if not isinstance(record["is_draft"], bool):
@@ -817,9 +846,9 @@ def parse_facts_record(record: Any) -> PrFacts:
     try:
         bot_reviews = tuple(
             BotReview(
-                state=str(item["state"]),
-                commit=str(item["commit"]),
-                submitted_at=str(item["submitted_at"]),
+                state=item["state"],
+                commit=item["commit"],
+                submitted_at=item["submitted_at"],
             )
             for item in reviews
         )
@@ -847,7 +876,7 @@ def parse_facts_record(record: Any) -> PrFacts:
 
 
 def load_census_cache(
-    path: Path, scopes: list[str]
+    path: Path, scopes: list[str], login: str
 ) -> tuple[float, list[PrFacts]] | None:
     """Return the generated stamp and facts of a valid matching snapshot, else None."""
     try:
@@ -856,6 +885,7 @@ def load_census_cache(
             not isinstance(payload, dict)
             or payload.get("version") != CENSUS_CACHE_VERSION
             or payload.get("scopes") != scopes
+            or payload.get("login") != login
         ):
             return None
         generated_at = float(payload["generated_at"])
@@ -867,18 +897,10 @@ def load_census_cache(
         return None
 
 
-def write_census_cache(
-    path: Path, scopes: list[str], facts: list[PrFacts], *, now: float | None = None
-) -> None:
-    """Atomically replace the shared census snapshot with mode 600."""
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write a JSON file atomically with mode 600 and fsync the directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "version": CENSUS_CACHE_VERSION,
-        "generated_at": current_epoch() if now is None else now,
-        "scopes": scopes,
-        "facts": [facts_record(fact) for fact in facts],
-    }
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".census.", text=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", text=True)
     tmp_path = Path(tmp_name)
     try:
         os.fchmod(fd, 0o600)
@@ -889,21 +911,58 @@ def write_census_cache(
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
         os.chmod(path, 0o600)
-    except OSError:
+        dir_fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
 
 
-@contextlib.contextmanager
-def census_lock(path: Path):
-    """Serialize census refreshes across shards with an exclusive advisory lock."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+def write_census_cache(
+    path: Path,
+    scopes: list[str],
+    facts: list[PrFacts],
+    login: str,
+    *,
+    now: float | None = None,
+) -> None:
+    """Atomically replace the shared census snapshot with mode 600."""
+    payload = {
+        "version": CENSUS_CACHE_VERSION,
+        "generated_at": current_epoch() if now is None else now,
+        "login": login,
+        "scopes": scopes,
+        "facts": [facts_record(fact) for fact in facts],
+    }
+    atomic_write_json(path, payload)
+
+
+def record_census_failure(cache: Path, error: str, *, now: float | None = None) -> None:
+    """Record a failed refresh so waiting shards do not repeat it serially."""
+    payload = {
+        "failed_at": current_epoch() if now is None else now,
+        "error": error[:500],
+    }
+    try:
+        atomic_write_json(cache / CENSUS_FAILURE, payload)
+    except OSError:
+        pass
+
+
+def recent_census_failure(cache: Path, *, ttl: float) -> str | None:
+    """Return the recent refresh failure message while its cooldown lasts."""
+    try:
+        payload = json.loads((cache / CENSUS_FAILURE).read_text(encoding="utf-8"))
+        failed_at = float(payload["failed_at"])
+        error = str(payload.get("error") or "census refresh failed")
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if 0 <= current_epoch() - failed_at < ttl:
+        return error
+    return None
 
 
 def cached_census(
@@ -918,42 +977,84 @@ def cached_census(
     """Share one census refresh across shards, with single-flight and stale fallback."""
     scopes = census_scopes(owners, repos)
     path = cache / CENSUS_CACHE
-    with census_lock(cache / CENSUS_CACHE_LOCK):
-        entry = load_census_cache(path, scopes)
-        if entry is not None:
-            generated_at, facts = entry
-            age = current_epoch() - generated_at
-            if 0 <= age < ttl:
-                print(f"census cache: hit age={age:.0f}s", file=sys.stderr)
-                return facts
-        stats: dict[str, Any] = {}
+    entry = load_census_cache(path, scopes, login)
+    if entry is not None:
+        generated_at, facts = entry
+        age = current_epoch() - generated_at
+        if 0 <= age < ttl:
+            print(f"census cache: hit age={age:.0f}s", file=sys.stderr)
+            return facts
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / CENSUS_CACHE_LOCK).open("a+", encoding="utf-8") as lock_handle:
+        locked = False
         try:
-            facts = fetch_census(owners, repos, login, stats=stats)
-        except (RuntimeError, OSError, ValueError, KeyError) as err:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                if entry is not None:
+                    generated_at, facts = entry
+                    age = current_epoch() - generated_at
+                    if 0 <= age <= stale:
+                        print(
+                            f"census cache: stale age={age:.0f}s while another shard refreshes",
+                            file=sys.stderr,
+                        )
+                        return facts
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                locked = True
+            entry = load_census_cache(path, scopes, login)
             if entry is not None:
-                generated_at, old_facts = entry
+                generated_at, facts = entry
                 age = current_epoch() - generated_at
-                if 0 <= age <= stale:
-                    print(
-                        f"census cache: stale age={age:.0f}s after {err}",
-                        file=sys.stderr,
-                    )
-                    return old_facts
-            raise
-        try:
-            write_census_cache(path, scopes, facts, now=current_epoch())
-        except OSError as err:
-            print(f"census cache: write failed: {err}", file=sys.stderr)
-        quota = stats.get("rate_limit")
-        if isinstance(quota, dict):
-            print(
-                f"github quota: source=fresh prs={len(facts)} cost={quota.get('cost')} "
-                f"remaining={quota.get('remaining')} reset={quota.get('resetAt')}",
-                file=sys.stderr,
-            )
-        else:
-            print(f"github quota: source=fresh prs={len(facts)}", file=sys.stderr)
-        return facts
+                if 0 <= age < ttl:
+                    print(f"census cache: hit age={age:.0f}s", file=sys.stderr)
+                    return facts
+            failure = recent_census_failure(cache, ttl=ttl)
+            if failure is not None:
+                if entry is not None:
+                    generated_at, old_facts = entry
+                    age = current_epoch() - generated_at
+                    if 0 <= age <= stale:
+                        print(
+                            f"census cache: stale age={age:.0f}s after recent failure: {failure}",
+                            file=sys.stderr,
+                        )
+                        return old_facts
+                raise RuntimeError(failure)
+            stats: dict[str, Any] = {}
+            try:
+                facts = fetch_census(owners, repos, login, stats=stats)
+            except (RuntimeError, OSError, ValueError, KeyError) as err:
+                record_census_failure(cache, str(err), now=current_epoch())
+                if entry is not None:
+                    generated_at, old_facts = entry
+                    age = current_epoch() - generated_at
+                    if 0 <= age <= stale:
+                        print(
+                            f"census cache: stale age={age:.0f}s after {err}",
+                            file=sys.stderr,
+                        )
+                        return old_facts
+                raise
+            try:
+                write_census_cache(path, scopes, facts, login, now=current_epoch())
+                (cache / CENSUS_FAILURE).unlink(missing_ok=True)
+            except OSError as err:
+                print(f"census cache: write failed: {err}", file=sys.stderr)
+            quota = stats.get("rate_limit")
+            if isinstance(quota, dict):
+                print(
+                    f"github quota: source=fresh prs={len(facts)} cost={quota.get('cost')} "
+                    f"remaining={quota.get('remaining')} reset={quota.get('resetAt')}",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"github quota: source=fresh prs={len(facts)}", file=sys.stderr)
+            return facts
+        finally:
+            if locked:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def parse_stamp(value: str) -> datetime:
@@ -1070,7 +1171,8 @@ def pr_state(cand: Candidate, login: str) -> PrState:
             "headRefOid",
             "--jq",
             ".headRefOid",
-        ]
+        ],
+        resource="graphql",
     )
     if view.returncode != 0:
         msg = f"cannot read head of {cand.repo}#{cand.number}: {view.stderr.strip()}"

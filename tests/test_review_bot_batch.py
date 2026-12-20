@@ -4242,7 +4242,7 @@ def test_census_cache_rejects_a_corrupt_snapshot_and_refreshes(sut, cache, mocke
     assert fetch.call_count == 1
     assert (
         sut.load_census_cache(
-            cache / sut.CENSUS_CACHE, sut.census_scopes(["os-autoinst"], [])
+            cache / sut.CENSUS_CACHE, sut.census_scopes(["os-autoinst"], []), "bot"
         )[1]
         == facts
     )
@@ -4438,6 +4438,139 @@ def test_fetch_census_records_quota_stats_and_requests_headers(sut, mocker):
     assert stats["rate_limit"]["cost"] == 4
     assert "--include" in run.call_args.args[0]
     assert run.call_args.args[0][:3] == [sut.gh_command(), "api", "graphql"]
+
+
+def test_census_cache_refreshes_when_the_login_changes(sut, cache, mocker):
+    fetch = mocker.patch.object(sut, "fetch_census", return_value=[make_facts(sut)])
+
+    sut.cached_census(cache, ["os-autoinst"], [], "bot")
+    sut.cached_census(cache, ["os-autoinst"], [], "other-bot")
+
+    assert fetch.call_count == 2
+
+
+def test_census_cache_records_failure_so_a_waiting_shard_does_not_refetch(
+    sut, cache, mocker
+):
+    fetch = mocker.patch.object(
+        sut, "fetch_census", side_effect=RuntimeError("gh rate limited")
+    )
+
+    with pytest.raises(RuntimeError, match="gh rate limited"):
+        sut.cached_census(cache, ["os-autoinst"], [], "bot")
+    with pytest.raises(RuntimeError, match="gh rate limited"):
+        sut.cached_census(cache, ["os-autoinst"], [], "bot")
+
+    assert fetch.call_count == 1
+    assert (cache / sut.CENSUS_FAILURE).exists()
+
+
+def test_census_cache_returns_facts_when_the_snapshot_cannot_be_written(
+    sut, cache, mocker, capsys
+):
+    facts = [make_facts(sut, number=1)]
+    mocker.patch.object(sut, "fetch_census", return_value=facts)
+    mocker.patch.object(sut, "write_census_cache", side_effect=OSError("disk full"))
+
+    assert sut.cached_census(cache, ["os-autoinst"], [], "bot") == facts
+    assert "census cache: write failed: disk full" in capsys.readouterr().err
+
+
+def test_parse_facts_record_rejects_invalid_types_and_review_states(sut):
+    record = sut.facts_record(make_facts(sut, number=1))
+    bad_count = {**record, "human_reviewers": True}
+    with pytest.raises(TypeError):
+        sut.parse_facts_record(bad_count)
+    bad_state = {
+        **record,
+        "bot_reviews": [
+            {"state": "BOGUS", "commit": "h", "submitted_at": "2026-01-01T00:00:00Z"}
+        ],
+    }
+    with pytest.raises(ValueError, match="unknown review state"):
+        sut.parse_facts_record(bad_state)
+    bad_review = {**record, "bot_reviews": [{"state": "APPROVED"}]}
+    with pytest.raises(TypeError, match="non-string review field"):
+        sut.parse_facts_record(bad_review)
+
+
+def test_retry_after_parses_an_http_date_from_stderr(sut, mocker):
+    mocker.patch.object(sut, "current_epoch", return_value=1000.0)
+    moment = datetime.fromtimestamp(1030, UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+    assert sut.retry_after_seconds({}, f"Retry-After: {moment}") == 30.0
+
+
+def test_api_read_retries_a_429_without_a_rate_limit_phrase(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(sut, "lookup_rate_limit_reset", return_value=None)
+    mocker.patch.object(sut.random, "uniform", side_effect=[60.0, 0.0])
+    mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(
+                returncode=1,
+                stdout="HTTP/2.0 429 Too Many Requests\n\n",
+                stderr="gh: request failed",
+            ),
+            MagicMock(returncode=0, stdout="HTTP/2.0 200 OK\n\nok", stderr=""),
+        ],
+    )
+
+    assert sut.api_read(["repos/o/r"]).stdout == "ok"
+    pause.assert_called_once_with(60.0)
+
+
+def test_api_read_classifies_503_with_retry_after_as_transient(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(
+                returncode=1,
+                stdout="HTTP/2.0 503 Service Unavailable\nRetry-After: 7\n\n",
+                stderr="gh: Service Unavailable (HTTP 503)",
+            ),
+            MagicMock(returncode=0, stdout="HTTP/2.0 200 OK\n\nok", stderr=""),
+        ],
+    )
+
+    assert sut.api_read(["repos/o/r"]).stdout == "ok"
+    pause.assert_called_once_with(sut.TRANSIENT_WAITS_S[0])
+
+
+def test_facts_for_pr_uses_graphql_reset_for_a_rate_limit(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(sut, "current_epoch", return_value=1000.0)
+    mocker.patch.object(sut.random, "uniform", return_value=0.0)
+    lookup = mocker.patch.object(sut, "lookup_rate_limit_reset", return_value=1010.0)
+    view = {
+        "number": 7,
+        "title": "A change",
+        "author": {"login": "okurz"},
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z",
+        "headRefOid": "h",
+        "commits": [{"committedDate": "2026-01-01T00:00:00Z"}],
+    }
+    mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(
+                returncode=1,
+                stdout="",
+                stderr="gh: API rate limit already exceeded for user ID 1.",
+            ),
+            MagicMock(returncode=0, stdout=json.dumps(view), stderr=""),
+        ],
+    )
+
+    assert sut.facts_for_pr("os-autoinst/openQA", 7, "bot").number == 7
+    lookup.assert_called_with("graphql")
+    pause.assert_called_once_with(10.0)
 
 
 def test_fetch_census_recovers_from_a_rate_limit_retry(sut, mocker):
