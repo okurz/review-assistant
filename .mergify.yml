@@ -1,0 +1,65 @@
+---
+merge_protections_settings:
+  post_comment: false
+  auto_merge_conditions:
+    - base = main
+merge_protections:
+  - name: require review
+    if:
+      - base = main
+      - -label = merge-fast
+      - -author = dependabot[bot]
+    success_conditions:
+      - &labels_open '-label ~= ^(acceptance-tests-needed|not-ready)$'
+      - &no_foreign_check_failure '-check-failure ~= ^(?!Mergify Merge Protections$).+$'
+      - &no_foreign_pending_check '-check-pending ~= ^(?!Mergify Merge Protections$).+$'
+      - &linear_history linear-history
+      - "#approved-reviews-by >= 2"
+      - &no_changes_requested "#changes-requested-reviews-by = 0"
+      - &no_review_requested "#review-requested = 0"
+  - name: merge-fast
+    if:
+      - base = main
+      - label = merge-fast
+      - -author = dependabot[bot]
+    success_conditions:
+      - *labels_open
+      - *no_foreign_check_failure
+      - *no_foreign_pending_check
+      - *linear_history
+      - *no_changes_requested
+      - *no_review_requested
+  - name: dependabot dependency bump
+    if:
+      - base = main
+      - author = dependabot[bot]
+      # Grouped updates carry one commit per update and fall to the
+      # one-approval rule below, matching qem-bot and qem-dashboard.
+      - "#commits = 1"
+      - -files ~= ^(?!\.github/workflows/[^/]+\.ya?ml$).+
+      - dependabot-update-type != version-update:semver-major
+      - "#dependabot-update-type >= 1"
+    success_conditions:
+      - *labels_open
+      - *no_foreign_check_failure
+      - *no_foreign_pending_check
+      - *linear_history
+      - *no_changes_requested
+      - *no_review_requested
+  - name: dependabot other
+    if:
+      - base = main
+      - author = dependabot[bot]
+      - or:
+          - "#commits != 1"
+          - files ~= ^(?!\.github/workflows/[^/]+\.ya?ml$).+
+          - dependabot-update-type = version-update:semver-major
+          - "#dependabot-update-type = 0"
+    success_conditions:
+      - *labels_open
+      - *no_foreign_check_failure
+      - *no_foreign_pending_check
+      - *linear_history
+      - "#approved-reviews-by >= 1"
+      - *no_changes_requested
+      - *no_review_requested
