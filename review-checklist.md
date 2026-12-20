@@ -81,6 +81,7 @@ Distilled from `review-learnings.md`. Read by `/pre-push-review` and `/address-r
 - Does a `require`/`order` duplicate the ordering Salt already gives states in one sls file (`state_auto_order` runs them top to bottom), and is every cross-file dependency (e.g. a user state in another sls, a package) declared explicitly with `require`?
 - Does a `cmd.run` precondition (`onlyif`, `unless`) hold on a fresh host's first highstate, and does a state that must reconcile (directory, ownership, mode) use an idempotent state (`file.directory`) instead of a one-shot command triggered by `onchanges` on another file?
 - Does a remount, reload, or other command that fails when its target is absent carry a guard (`onlyif: mountpoint -q …`)?
+- Does every cross-file state reference (`require`, `onchanges_in`, `watch_in`) have its defining SLS in `include:` so a standalone `state.apply <sls>` resolves it (e.g. `systemd_daemon_reload` needs `systemd_reload`)?
 
 ## Scope
 
