@@ -33,7 +33,13 @@ private skills.
   both the driver and the session (`REVIEW_BOT_GH=gh`); a split-container
   credential boundary is tracked as a follow-up improvement.
 - `/home/reviewbot/.cache/review-bot` is a cluster PVC holding `skipped.json`,
-  `deferred.json`, `waits.csv`, shallow clones and `cycle.log`.
+  `deferred.json`, `waits.csv`, the shared `census.json` snapshot and lock, shallow
+  clones and `cycle.log`. One shard refreshes the census per 300-second TTL under the
+  lock; the other shards reuse the snapshot, with a bounded stale fallback when the
+  refresh fails.
+- GitHub reads retry transient 5xx failures with short backoff and rate-limit failures
+  with `Retry-After`, the GraphQL reset time, or exponential backoff with jitter. Review
+  posts and replies are never retried in the same cycle.
 - `/tmp` is a 2 Gi emptyDir for PR worktrees and `/tmp/heartbeat`; `/var/tmp/review-bot`
   is a 512 Mi emptyDir for per-PR logs; `/home/reviewbot/.pi/agent` is a 256 Mi emptyDir
   populated at startup from `/opt/review-bot/pi-agent` because `pi` writes trust and

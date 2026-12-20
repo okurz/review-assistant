@@ -4158,3 +4158,317 @@ def test_run_review_removes_a_stale_gate_json(sut, tmp_path, mocker):
     sut.run_review(cand, tmp_path, dry_run=False, log_dir=tmp_path, timeout=5)
 
     assert not stale.exists()
+
+
+def test_census_cache_reuses_a_fresh_snapshot_without_another_fetch(
+    sut, cache, mocker, capsys
+):
+    facts = [
+        sut.PrFacts(
+            **{
+                **make_facts(sut, number=1).__dict__,
+                "requested_reviewers": ("os-autoinst-review",),
+                "bot_reviews": (
+                    sut.BotReview("APPROVED", "h1", "2026-01-01T00:00:00Z"),
+                ),
+            }
+        )
+    ]
+    fetch = mocker.patch.object(sut, "fetch_census", return_value=facts)
+
+    assert sut.cached_census(cache, ["os-autoinst"], [], "bot") == facts
+    assert sut.cached_census(cache, ["os-autoinst"], [], "bot") == facts
+
+    assert fetch.call_count == 1
+    assert (cache / sut.CENSUS_CACHE).stat().st_mode & 0o777 == 0o600
+    assert "census cache: hit" in capsys.readouterr().err
+
+
+def test_census_cache_refreshes_after_the_ttl(sut, cache, mocker):
+    clock = [1000.0]
+    mocker.patch.object(sut, "current_epoch", side_effect=lambda: clock[0])
+    facts = [make_facts(sut, number=1)]
+    fetch = mocker.patch.object(sut, "fetch_census", return_value=facts)
+
+    sut.cached_census(cache, ["os-autoinst"], [], "bot")
+    clock[0] += sut.CENSUS_CACHE_TTL_S + 1
+    sut.cached_census(cache, ["os-autoinst"], [], "bot")
+
+    assert fetch.call_count == 2
+
+
+def test_census_cache_uses_a_bounded_stale_snapshot_when_refresh_fails(
+    sut, cache, mocker, capsys
+):
+    clock = [1000.0]
+    mocker.patch.object(sut, "current_epoch", side_effect=lambda: clock[0])
+    facts = [make_facts(sut, number=1)]
+    fetch = mocker.patch.object(
+        sut, "fetch_census", side_effect=[facts, RuntimeError("gh rate limited")]
+    )
+
+    sut.cached_census(cache, ["os-autoinst"], [], "bot")
+    clock[0] += sut.CENSUS_CACHE_TTL_S + 1
+    assert sut.cached_census(cache, ["os-autoinst"], [], "bot") == facts
+    assert fetch.call_count == 2
+    assert "census cache: stale" in capsys.readouterr().err
+
+
+def test_census_cache_rejects_a_stale_snapshot_after_the_grace_period(
+    sut, cache, mocker
+):
+    clock = [1000.0]
+    mocker.patch.object(sut, "current_epoch", side_effect=lambda: clock[0])
+    facts = [make_facts(sut, number=1)]
+    mocker.patch.object(
+        sut, "fetch_census", side_effect=[facts, RuntimeError("gh rate limited")]
+    )
+
+    sut.cached_census(cache, ["os-autoinst"], [], "bot")
+    clock[0] += sut.CENSUS_CACHE_STALE_S + 1
+    with pytest.raises(RuntimeError, match="gh rate limited"):
+        sut.cached_census(cache, ["os-autoinst"], [], "bot")
+
+
+def test_census_cache_rejects_a_corrupt_snapshot_and_refreshes(sut, cache, mocker):
+    (cache).mkdir(parents=True)
+    (cache / sut.CENSUS_CACHE).write_text(
+        '{"version": 1, "facts": [1]}', encoding="utf-8"
+    )
+    facts = [make_facts(sut, number=1)]
+    fetch = mocker.patch.object(sut, "fetch_census", return_value=facts)
+
+    assert sut.cached_census(cache, ["os-autoinst"], [], "bot") == facts
+    assert fetch.call_count == 1
+    assert (
+        sut.load_census_cache(
+            cache / sut.CENSUS_CACHE, sut.census_scopes(["os-autoinst"], [])
+        )[1]
+        == facts
+    )
+
+
+def test_census_cache_refreshes_when_the_scope_changes(sut, cache, mocker):
+    fetch = mocker.patch.object(sut, "fetch_census", return_value=[make_facts(sut)])
+
+    sut.cached_census(cache, ["os-autoinst"], [], "bot")
+    sut.cached_census(cache, ["openSUSE"], [], "bot")
+
+    assert fetch.call_count == 2
+
+
+def test_census_cache_single_flight_fetches_once_for_concurrent_shards(
+    sut, cache, mocker
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    calls: list[int] = []
+    facts = [make_facts(sut, number=1)]
+
+    def fake_fetch(owners, repos, login, *, stats=None):
+        calls.append(1)
+        time.sleep(0.05)
+        return facts
+
+    mocker.patch.object(sut, "fetch_census", side_effect=fake_fetch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda _: sut.cached_census(cache, ["os-autoinst"], [], "bot"), range(2)
+            )
+        )
+
+    assert results == [facts, facts]
+    assert len(calls) == 1
+
+
+def test_api_read_honours_retry_after_and_strips_headers(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(sut.random, "uniform", return_value=0.0)
+    run = mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(
+                returncode=1,
+                stdout="HTTP/2.0 429 Too Many Requests\nRetry-After: 7\n\n",
+                stderr="gh: Too Many Requests (HTTP 429)",
+            ),
+            MagicMock(
+                returncode=0,
+                stdout='HTTP/2.0 200 OK\nX-RateLimit-Remaining: 4999\n\n{"ok": true}',
+                stderr="",
+            ),
+        ],
+    )
+
+    result = sut.api_read(["graphql", "-f", "q={}"], resource="graphql")
+
+    assert result.returncode == 0
+    assert result.stdout == '{"ok": true}'
+    assert "--include" in run.call_args_list[0].args[0]
+    assert run.call_args_list[0].args[0][:3] == [sut.gh_command(), "api", "graphql"]
+    pause.assert_called_once_with(7.0)
+
+
+def test_api_read_waits_for_the_rate_limit_reset_header(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(sut, "current_epoch", return_value=1000.0)
+    mocker.patch.object(sut.random, "uniform", return_value=0.0)
+    mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(
+                returncode=1,
+                stdout=(
+                    "HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\n"
+                    "X-RateLimit-Reset: 1120\n\n"
+                ),
+                stderr="gh: API rate limit already exceeded for user ID 1.",
+            ),
+            MagicMock(returncode=0, stdout="HTTP/2.0 200 OK\n\nok", stderr=""),
+        ],
+    )
+
+    assert sut.api_read(["repos/o/r"], resource="core").stdout == "ok"
+    pause.assert_called_once_with(120.0)
+
+
+def test_api_read_queries_rate_limit_endpoint_when_headers_are_missing(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(sut, "current_epoch", return_value=1000.0)
+    mocker.patch.object(sut.random, "uniform", return_value=0.0)
+    run = mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(
+                returncode=1,
+                stdout="",
+                stderr="gh: API rate limit already exceeded for user ID 1.",
+            ),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps({"resources": {"graphql": {"reset": 1030}}}),
+                stderr="",
+            ),
+            MagicMock(returncode=0, stdout="ok", stderr=""),
+        ],
+    )
+
+    assert sut.api_read(["graphql", "-f", "q={}"], resource="graphql").stdout == "ok"
+    assert run.call_args_list[1].args[0] == [sut.gh_command(), "api", "rate_limit"]
+    pause.assert_called_once_with(30.0)
+
+
+def test_api_read_uses_exponential_backoff_when_reset_is_unknown(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(sut, "lookup_rate_limit_reset", return_value=None)
+    mocker.patch.object(
+        sut.random,
+        "uniform",
+        side_effect=[60.0, 0.0, 120.0, 0.0, 240.0, 0.0],
+    )
+    run = mocker.patch.object(
+        sut,
+        "run",
+        return_value=MagicMock(
+            returncode=1,
+            stdout="",
+            stderr="gh: secondary rate limit",
+        ),
+    )
+
+    result = sut.api_read(["repos/o/r"], resource="core")
+
+    assert result.returncode == 1
+    assert run.call_count == sut.RATE_LIMIT_ATTEMPTS + 1
+    assert [call.args[0] for call in pause.call_args_list] == [60.0, 120.0, 240.0]
+
+
+def test_read_retries_a_transient_5xx_with_short_backoff(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    run = mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(returncode=1, stdout="", stderr="gh: HTTP 502 Bad Gateway"),
+            MagicMock(returncode=0, stdout="ok", stderr=""),
+        ],
+    )
+
+    assert sut.gh_read(["pr", "view", "1"]).stdout == "ok"
+    assert run.call_count == 2
+    pause.assert_called_once_with(sut.TRANSIENT_WAITS_S[0])
+
+
+def test_read_does_not_retry_an_ordinary_failure(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    run = mocker.patch.object(
+        sut,
+        "run",
+        return_value=MagicMock(returncode=1, stdout="", stderr="not found"),
+    )
+
+    assert sut.gh_read(["pr", "view", "1"]).returncode == 1
+    assert run.call_count == 1
+    pause.assert_not_called()
+
+
+def test_fetch_census_records_quota_stats_and_requests_headers(sut, mocker):
+    page = {
+        "rateLimit": {"cost": 4, "remaining": 123, "resetAt": "2026-12-20T10:53:00Z"},
+        "search": {
+            "pageInfo": {"hasNextPage": False, "endCursor": ""},
+            "nodes": [census_node()],
+        },
+    }
+    output = (
+        f"HTTP/2.0 200 OK\nX-RateLimit-Remaining: 123\n\n{json.dumps({'data': page})}"
+    )
+    run = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=0, stdout=output, stderr="")
+    )
+    stats: dict[str, Any] = {}
+
+    facts = sut.fetch_census(["os-autoinst"], [], "os-autoinst-review", stats=stats)
+
+    assert [fact.number for fact in facts] == [7779]
+    assert stats["rate_limit"]["cost"] == 4
+    assert "--include" in run.call_args.args[0]
+    assert run.call_args.args[0][:3] == [sut.gh_command(), "api", "graphql"]
+
+
+def test_fetch_census_recovers_from_a_rate_limit_retry(sut, mocker):
+    pause = mocker.patch.object(sut, "pause")
+    mocker.patch.object(sut, "current_epoch", return_value=1000.0)
+    mocker.patch.object(sut.random, "uniform", return_value=0.0)
+    page = {
+        "search": {
+            "pageInfo": {"hasNextPage": False, "endCursor": ""},
+            "nodes": [census_node()],
+        }
+    }
+    mocker.patch.object(
+        sut,
+        "run",
+        side_effect=[
+            MagicMock(
+                returncode=1,
+                stdout="HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1010\n\n",
+                stderr="gh: API rate limit already exceeded for user ID 1.",
+            ),
+            MagicMock(
+                returncode=0,
+                stdout=f"HTTP/2.0 200 OK\n\n{json.dumps({'data': page})}",
+                stderr="",
+            ),
+        ],
+    )
+
+    assert [
+        fact.number
+        for fact in sut.fetch_census(["os-autoinst"], [], "os-autoinst-review")
+    ] == [7779]
+    pause.assert_called_once_with(10.0)

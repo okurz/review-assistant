@@ -44,8 +44,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -55,6 +57,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -97,6 +100,17 @@ RUNNER_ENV_ALLOWLIST = (
     "DBUS_SESSION_BUS_ADDRESS",
 )
 DEFAULT_INTERVAL = 300.0
+CENSUS_CACHE = "census.json"
+CENSUS_CACHE_LOCK = "census.lock"
+CENSUS_CACHE_VERSION = 1
+CENSUS_CACHE_TTL_S = 300.0
+CENSUS_CACHE_STALE_S = 1800.0
+TRANSIENT_WAITS_S = (2.0, 5.0, 10.0)
+RATE_LIMIT_ATTEMPTS = 3
+RATE_LIMIT_BACKOFF_BASE_S = 60.0
+RATE_LIMIT_BACKOFF_MAX_S = 1800.0
+RATE_LIMIT_MAX_WAIT_S = 3700.0
+RATE_LIMIT_JITTER_S = 60.0
 REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
 VERDICT_STATES = {
     "APPROVE": "APPROVED",
@@ -138,6 +152,7 @@ LATENCY_CLASSES = ("C1", "C2", "C3", "C4")
 LATENCY_TARGETS = {"C1": 3600.0, "C2": 4 * 3600.0, "C3": 86400.0}
 C4_PER_CYCLE = 2.0
 CENSUS_QUERY = """query($q: String!, $cursor: String) {
+  rateLimit { cost remaining limit resetAt used }
   search(query: $q, type: ISSUE, first: 100, after: $cursor) {
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest {
@@ -287,6 +302,16 @@ class Latency:
     p95_seconds: float
 
 
+@dataclass(frozen=True)
+class GhReadResult:
+    """One read-only GitHub call after header parsing and rate-limit retries."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    headers: dict[str, str]
+
+
 def still_blocked(bot: list[tuple[str, str]]) -> bool:
     """Return whether the bot's latest decisive review requests changes (a comment neither blocks nor lifts)."""
     decisive = [(state, commit) for state, commit in bot if state != "COMMENTED"]
@@ -346,9 +371,180 @@ def run(
     )
 
 
+def current_epoch() -> float:
+    """Return the current UTC epoch; the seam keeps cache and backoff tests off the clock."""
+    return time.time()
+
+
+def as_text(value: Any) -> str:
+    """Return a subprocess stream only when it is text, tolerating test doubles."""
+    return value if isinstance(value, str) else ""
+
+
+def split_include_output(output: str) -> tuple[dict[str, str], str]:
+    """Split ``gh api --include`` output into lowercase headers and the response body."""
+    normalized = output.replace("\r\n", "\n")
+    if not normalized.startswith("HTTP/"):
+        return {}, output
+    head, separator, body = normalized.partition("\n\n")
+    if not separator:
+        return {}, output
+    headers: dict[str, str] = {}
+    for line in head.splitlines()[1:]:
+        if ":" in line:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+    return headers, body
+
+
+def retry_after_seconds(headers: dict[str, str], stderr: str = "") -> float | None:
+    """Parse a Retry-After header, numeric or HTTP-date, from headers or raw stderr."""
+    value = headers.get("retry-after", "")
+    if not value:
+        match = re.search(r"(?im)^\s*retry-after:\s*(\S+)\s*$", stderr or "")
+        value = match.group(1) if match else ""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            moment = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return max(0.0, (moment - datetime.now(UTC)).total_seconds())
+
+
+def failure_kind(result: GhReadResult) -> str:
+    """Classify a failed read as rate limit, transient 5xx, or an ordinary error."""
+    if result.returncode == 0:
+        return ""
+    combined = f"{result.stderr}\n{result.stdout}".lower()
+    if (
+        any(
+            pattern in combined
+            for pattern in (
+                "api rate limit already exceeded",
+                "rate limit exceeded",
+                "secondary rate limit",
+                "abuse detection",
+                "too many requests",
+            )
+        )
+        or result.headers.get("retry-after")
+        or result.headers.get("x-ratelimit-remaining") == "0"
+    ):
+        return "rate_limit"
+    if re.search(
+        r"http 5\d\d|bad gateway|gateway timeout|service unavailable|unexpected end of json input",
+        combined,
+    ):
+        return "transient"
+    return ""
+
+
+def lookup_rate_limit_reset(resource: str) -> float | None:
+    """Ask the rate-limit endpoint for the reset epoch of a resource."""
+    res = run([gh_command(), "api", "rate_limit"])
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(as_text(res.stdout) or "{}")
+        item = (data.get("resources") or {}).get(resource) or {}
+        return float(item["reset"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def read_with_retry(
+    cmd: list[str], *, resource: str = "core", include_headers: bool = False
+) -> GhReadResult:
+    """Run a read-only GitHub call with Retry-After, reset wait and short 5xx retries."""
+    rate_retries = 0
+    transient_retries = 0
+    waited_for_rate_limit = False
+    while True:
+        raw = run(cmd)
+        headers, body = (
+            split_include_output(as_text(raw.stdout))
+            if include_headers
+            else ({}, as_text(raw.stdout))
+        )
+        result = GhReadResult(
+            returncode=int(getattr(raw, "returncode", 0) or 0),
+            stdout=body,
+            stderr=as_text(getattr(raw, "stderr", "")),
+            headers=headers,
+        )
+        if result.returncode == 0:
+            if waited_for_rate_limit:
+                print("github rate limit: retry succeeded", file=sys.stderr)
+            return result
+        kind = failure_kind(result)
+        if kind == "transient" and transient_retries < len(TRANSIENT_WAITS_S):
+            wait = TRANSIENT_WAITS_S[transient_retries]
+            transient_retries += 1
+            print(
+                f"github read: transient failure; waiting {wait:.0f}s ({transient_retries}/{len(TRANSIENT_WAITS_S)})",
+                file=sys.stderr,
+            )
+            pause(wait)
+            continue
+        if kind == "rate_limit" and rate_retries < RATE_LIMIT_ATTEMPTS:
+            retry_after = retry_after_seconds(headers, result.stderr)
+            if retry_after is not None:
+                wait = retry_after
+                reason = f"Retry-After {retry_after:.0f}s"
+            else:
+                reset_epoch = None
+                if headers.get("x-ratelimit-reset"):
+                    with contextlib.suppress(ValueError):
+                        reset_epoch = float(headers["x-ratelimit-reset"])
+                if reset_epoch is None:
+                    reset_epoch = lookup_rate_limit_reset(resource)
+                if reset_epoch is not None and reset_epoch > current_epoch():
+                    wait = min(RATE_LIMIT_MAX_WAIT_S, reset_epoch - current_epoch())
+                    reason = f"reset in {wait:.0f}s"
+                else:
+                    cap = min(
+                        RATE_LIMIT_BACKOFF_BASE_S * (2**rate_retries),
+                        RATE_LIMIT_BACKOFF_MAX_S,
+                    )
+                    wait = random.uniform(0, cap)
+                    reason = f"backoff cap {cap:.0f}s"
+            wait = min(RATE_LIMIT_MAX_WAIT_S, max(0.0, wait)) + random.uniform(
+                0, RATE_LIMIT_JITTER_S
+            )
+            rate_retries += 1
+            print(
+                f"github rate limit: {reason}; waiting {wait:.0f}s ({rate_retries}/{RATE_LIMIT_ATTEMPTS})",
+                file=sys.stderr,
+            )
+            pause(wait)
+            waited_for_rate_limit = True
+            continue
+        return result
+
+
+def gh_read(args: list[str], *, resource: str = "core") -> GhReadResult:
+    """Run a read-only gh subcommand with rate-limit and transient retries."""
+    return read_with_retry([gh_command(), *args], resource=resource)
+
+
+def api_read(args: list[str], *, resource: str = "core") -> GhReadResult:
+    """Run a read-only gh api call with response headers for Retry-After and reset metadata."""
+    if args and args[0] == "graphql":
+        cmd = [gh_command(), "api", "graphql", "--include", *args[1:]]
+    else:
+        cmd = [gh_command(), "api", "--include", *args]
+    return read_with_retry(cmd, resource=resource, include_headers=True)
+
+
 def bot_login() -> str:
     """Return the review bot login, falling back to the known identity."""
-    res = run([gh_command(), "api", "user", "--jq", ".login"])
+    res = gh_read(["api", "user", "--jq", ".login"])
     return (
         res.stdout.strip()
         if res.returncode == 0 and res.stdout.strip()
@@ -461,7 +657,7 @@ def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
     token cannot read, while the sample path reviews its PRs whatever their draft state.
     """
     fields = "number,title,author,isDraft,createdAt,updatedAt,headRefOid,additions,deletions,reviews,comments,commits"
-    res = run([gh_command(), "pr", "view", str(number), "-R", repo, "--json", fields])
+    res = gh_read(["pr", "view", str(number), "-R", repo, "--json", fields])
     if res.returncode != 0:
         msg = f"cannot read {repo}#{number}: {res.stderr.strip()}"
         raise RuntimeError(msg)
@@ -485,16 +681,20 @@ def facts_for_pr(repo: str, number: int, login: str) -> PrFacts:
     return facts_from_node(node, login)
 
 
-def fetch_census(owners: list[str], repos: list[str], login: str) -> list[PrFacts]:
+def fetch_census(
+    owners: list[str],
+    repos: list[str],
+    login: str,
+    *,
+    stats: dict[str, Any] | None = None,
+) -> list[PrFacts]:
     """Read every open PR of the scopes, one GraphQL search page of 100 PRs per call."""
     found: dict[tuple[str, int], PrFacts] = {}
     for search in census_scopes(owners, repos):
         cursor = ""
         while True:
-            res = run(
+            res = api_read(
                 [
-                    gh_command(),
-                    "api",
                     "graphql",
                     "-f",
                     f"query={CENSUS_QUERY}",
@@ -502,12 +702,17 @@ def fetch_census(owners: list[str], repos: list[str], login: str) -> list[PrFact
                     f"q={search}",
                     "-f",
                     f"cursor={cursor}",
-                ]
+                ],
+                resource="graphql",
             )
             if res.returncode != 0:
                 msg = f"census failed for {search}: {res.stderr.strip()}"
                 raise RuntimeError(msg)
-            page = json.loads(res.stdout or "{}")["data"]["search"]
+            payload = json.loads(res.stdout or "{}")
+            data = payload.get("data") or {}
+            if stats is not None and isinstance(data.get("rateLimit"), dict):
+                stats["rate_limit"] = data["rateLimit"]
+            page = data["search"]
             for node in page["nodes"]:
                 if node:
                     facts = facts_from_node(node, login)
@@ -516,6 +721,239 @@ def fetch_census(owners: list[str], repos: list[str], login: str) -> list[PrFact
                 break
             cursor = page["pageInfo"]["endCursor"]
     return list(found.values())
+
+
+def facts_record(facts: PrFacts) -> dict[str, Any]:
+    """Serialize one PrFacts record for the shared census snapshot."""
+    return {
+        "repo": facts.repo,
+        "number": facts.number,
+        "title": facts.title,
+        "author": facts.author,
+        "created_at": facts.created_at,
+        "updated_at": facts.updated_at,
+        "head": facts.head,
+        "head_at": facts.head_at,
+        "is_draft": facts.is_draft,
+        "requested_reviewers": list(facts.requested_reviewers),
+        "bot_reviews": [
+            {
+                "state": review.state,
+                "commit": review.commit,
+                "submitted_at": review.submitted_at,
+            }
+            for review in facts.bot_reviews
+        ],
+        "human_activity_at": facts.human_activity_at,
+        "human_reviewers": facts.human_reviewers,
+        "additions": facts.additions,
+        "deletions": facts.deletions,
+        "author_association": facts.author_association,
+    }
+
+
+def parse_facts_record(record: Any) -> PrFacts:
+    """Validate and rebuild one PrFacts record from the census snapshot."""
+    if not isinstance(record, dict):
+        msg = "census cache record is not an object"
+        raise TypeError(msg)
+    required = (
+        "repo",
+        "number",
+        "title",
+        "author",
+        "created_at",
+        "updated_at",
+        "head",
+        "head_at",
+        "is_draft",
+        "requested_reviewers",
+        "bot_reviews",
+        "human_activity_at",
+        "human_reviewers",
+        "additions",
+        "deletions",
+        "author_association",
+    )
+    missing = [key for key in required if key not in record]
+    if missing:
+        msg = f"census cache record is missing {', '.join(missing)}"
+        raise ValueError(msg)
+    if not isinstance(record["repo"], str) or not isinstance(record["number"], int):
+        msg = "census cache record has an invalid repository or number"
+        raise TypeError(msg)
+    reviewers = record["requested_reviewers"]
+    reviews = record["bot_reviews"]
+    if not isinstance(reviewers, list) or not all(
+        isinstance(item, str) for item in reviewers
+    ):
+        msg = "census cache record has invalid requested_reviewers"
+        raise ValueError(msg)
+    if not isinstance(reviews, list) or not all(
+        isinstance(item, dict) for item in reviews
+    ):
+        msg = "census cache record has invalid bot_reviews"
+        raise ValueError(msg)
+    for name in (
+        "title",
+        "author",
+        "created_at",
+        "updated_at",
+        "head",
+        "head_at",
+        "human_activity_at",
+        "author_association",
+    ):
+        if not isinstance(record[name], str):
+            msg = f"census cache record has invalid {name}"
+            raise TypeError(msg)
+    for name in ("human_reviewers", "additions", "deletions"):
+        if not isinstance(record[name], int):
+            msg = f"census cache record has invalid {name}"
+            raise TypeError(msg)
+    if not isinstance(record["is_draft"], bool):
+        msg = "census cache record has invalid is_draft"
+        raise TypeError(msg)
+    try:
+        bot_reviews = tuple(
+            BotReview(
+                state=str(item["state"]),
+                commit=str(item["commit"]),
+                submitted_at=str(item["submitted_at"]),
+            )
+            for item in reviews
+        )
+        return PrFacts(
+            repo=record["repo"],
+            number=record["number"],
+            title=record["title"],
+            author=record["author"],
+            created_at=record["created_at"],
+            updated_at=record["updated_at"],
+            head=record["head"],
+            head_at=record["head_at"],
+            is_draft=record["is_draft"],
+            requested_reviewers=tuple(reviewers),
+            bot_reviews=bot_reviews,
+            human_activity_at=record["human_activity_at"],
+            human_reviewers=record["human_reviewers"],
+            additions=record["additions"],
+            deletions=record["deletions"],
+            author_association=record["author_association"],
+        )
+    except (KeyError, TypeError, ValueError) as err:
+        msg = f"census cache record is malformed: {err}"
+        raise ValueError(msg) from err
+
+
+def load_census_cache(
+    path: Path, scopes: list[str]
+) -> tuple[float, list[PrFacts]] | None:
+    """Return the generated stamp and facts of a valid matching snapshot, else None."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != CENSUS_CACHE_VERSION
+            or payload.get("scopes") != scopes
+        ):
+            return None
+        generated_at = float(payload["generated_at"])
+        records = payload["facts"]
+        if not isinstance(records, list):
+            return None
+        return generated_at, [parse_facts_record(record) for record in records]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def write_census_cache(
+    path: Path, scopes: list[str], facts: list[PrFacts], *, now: float | None = None
+) -> None:
+    """Atomically replace the shared census snapshot with mode 600."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": CENSUS_CACHE_VERSION,
+        "generated_at": current_epoch() if now is None else now,
+        "scopes": scopes,
+        "facts": [facts_record(fact) for fact in facts],
+    }
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".census.", text=True)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def census_lock(path: Path):
+    """Serialize census refreshes across shards with an exclusive advisory lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def cached_census(
+    cache: Path,
+    owners: list[str],
+    repos: list[str],
+    login: str,
+    *,
+    ttl: float = CENSUS_CACHE_TTL_S,
+    stale: float = CENSUS_CACHE_STALE_S,
+) -> list[PrFacts]:
+    """Share one census refresh across shards, with single-flight and stale fallback."""
+    scopes = census_scopes(owners, repos)
+    path = cache / CENSUS_CACHE
+    with census_lock(cache / CENSUS_CACHE_LOCK):
+        entry = load_census_cache(path, scopes)
+        if entry is not None:
+            generated_at, facts = entry
+            age = current_epoch() - generated_at
+            if 0 <= age < ttl:
+                print(f"census cache: hit age={age:.0f}s", file=sys.stderr)
+                return facts
+        stats: dict[str, Any] = {}
+        try:
+            facts = fetch_census(owners, repos, login, stats=stats)
+        except (RuntimeError, OSError, ValueError, KeyError) as err:
+            if entry is not None:
+                generated_at, old_facts = entry
+                age = current_epoch() - generated_at
+                if 0 <= age <= stale:
+                    print(
+                        f"census cache: stale age={age:.0f}s after {err}",
+                        file=sys.stderr,
+                    )
+                    return old_facts
+            raise
+        try:
+            write_census_cache(path, scopes, facts, now=current_epoch())
+        except OSError as err:
+            print(f"census cache: write failed: {err}", file=sys.stderr)
+        quota = stats.get("rate_limit")
+        if isinstance(quota, dict):
+            print(
+                f"github quota: source=fresh prs={len(facts)} cost={quota.get('cost')} "
+                f"remaining={quota.get('remaining')} reset={quota.get('resetAt')}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"github quota: source=fresh prs={len(facts)}", file=sys.stderr)
+        return facts
 
 
 def parse_stamp(value: str) -> datetime:
@@ -621,9 +1059,8 @@ def obligation(facts: PrFacts, *, cutoff: str) -> tuple[str, str] | None:
 
 def pr_state(cand: Candidate, login: str) -> PrState:
     """Read the head sha and the bot's reviews of one PR."""
-    view = run(
+    view = gh_read(
         [
-            gh_command(),
             "pr",
             "view",
             str(cand.number),
@@ -639,9 +1076,8 @@ def pr_state(cand: Candidate, login: str) -> PrState:
         msg = f"cannot read head of {cand.repo}#{cand.number}: {view.stderr.strip()}"
         raise RuntimeError(msg)
     head = view.stdout.strip()
-    reviews = run(
+    reviews = gh_read(
         [
-            gh_command(),
             "api",
             "--paginate",
             f"repos/{cand.repo}/pulls/{cand.number}/reviews?per_page=100",
@@ -670,9 +1106,7 @@ PENDING_RUN_STATES = frozenset(
 
 def head_runs(repo: str, head: str) -> list[dict[str, Any]]:
     """Return the workflow runs of one head commit; an unreadable answer counts as none."""
-    res = run(
-        [gh_command(), "api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"]
-    )
+    res = api_read([f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"])
     if res.returncode != 0:
         return []
     return list(json.loads(res.stdout or "{}").get("workflow_runs") or [])
@@ -2286,7 +2720,7 @@ def run_cycle(args: argparse.Namespace) -> int:
     if sample is not None:
         return sample
     try:
-        found = fetch_census(owners, args.repos, login)
+        found = cached_census(cache, owners, args.repos, login)
     except (RuntimeError, OSError, ValueError, KeyError) as err:
         print(f"census failed: {err}", file=sys.stderr)
         return 1
