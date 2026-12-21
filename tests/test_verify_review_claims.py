@@ -270,6 +270,55 @@ def test_leaves_a_resolved_thread_out_of_the_open_points(gate):
     assert "#discussion_r8" in out["body"]
 
 
+def test_leaves_a_withdrawn_thread_out_of_the_open_points(gate):
+    threads = [
+        comment(7, "The fetch_data point.", path="t/01-foo.t", line=3),
+        comment(8, "The second point.", path="t/02-foo.t", line=4),
+    ]
+    threads[0]["withdrawn"] = True
+    code, out = gate(draft="", threads=threads)
+    assert code == 0, out["errors"]
+    assert out["still_open"] == [8]
+    assert "#discussion_r7" not in out["body"]
+    assert "#discussion_r8" in out["body"]
+
+
+def test_a_withdrawn_reply_takes_its_point_out_of_the_body(gate):
+    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
+    code, out = gate(
+        draft="",
+        threads=threads,
+        replies=[
+            {
+                "id": 7,
+                "body": "Addressed in abc1234: the queue now bounds its output.",
+                "withdrawn": True,
+            }
+        ],
+    )
+    assert code == 0, out["errors"]
+    assert out["still_open"] == []
+    assert "blocking:" not in out["body"]
+    assert out["replies"] == [
+        {
+            "id": 7,
+            "body": "Addressed in abc1234: the queue now bounds its output.",
+        }
+    ]
+
+
+def test_a_still_open_reply_keeps_its_point_in_the_body(gate):
+    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
+    code, out = gate(
+        draft="",
+        threads=threads,
+        replies=[{"id": 7, "body": "Re-checked at abc1234: still open."}],
+    )
+    assert code == 0, out["errors"]
+    assert out["still_open"] == [7]
+    assert "#discussion_r7" in out["body"]
+
+
 def test_allows_an_answer_bullet_that_names_answerer_and_commit(gate):
     code, out = gate(
         draft=(

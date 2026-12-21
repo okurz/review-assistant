@@ -416,14 +416,19 @@ def created(comment):
 
 def still_open(threads, bot):
     """Bot root comments whose thread carries no human reply after the bot's last word, minus the
-    threads somebody resolved: a resolve is the author's answer to the point."""
+    threads somebody resolved or the bot withdrew: a resolve or a withdrawal closes the point."""
     replies = {}
     for c in threads:
         if c.get("in_reply_to_id"):
             replies.setdefault(c["in_reply_to_id"], []).append(c)
     open_roots = []
     for root in threads:
-        if root.get("in_reply_to_id") or login(root) != bot or root.get("resolved"):
+        if (
+            root.get("in_reply_to_id")
+            or login(root) != bot
+            or root.get("resolved")
+            or root.get("withdrawn")
+        ):
             continue
         thread = sorted([root] + replies.get(root.get("id"), []), key=created)
         last = max((c for c in thread if login(c) == bot), key=created)
@@ -551,7 +556,7 @@ def comment_link(comment, repo, pr):
     )
 
 
-def open_points_block(threads, bot, repo, pr, approved=False):
+def open_points_block(threads, bot, repo, pr, approved=False, withdrawn=()):
     """Return the bot's unanswered points as one permalink bullet each, so the author lands in the
     thread instead of searching for a path or a paraphrase of the discussion.
 
@@ -562,6 +567,8 @@ def open_points_block(threads, bot, repo, pr, approved=False):
         return ""
     bullets = []
     for root in still_open(threads, bot):
+        if root.get("id") in withdrawn:
+            continue
         path = root.get("path") or "the diff"
         line = root.get("line") or root.get("original_line")
         where = f"`{path}:{line}`" if path != "the diff" and line else f"`{path}`"
@@ -939,6 +946,11 @@ def main():
     open_ids = {c.get("id") for c in open_roots}
     human_ids = {c.get("id") for c in human_roots}
     answerable_ids = open_ids | human_ids | {c.get("id") for c in answered_roots}
+    withdrawn_ids = {
+        r.get("id") for r in replies if not r.get("comment") and r.get("withdrawn")
+    }
+    open_roots = [c for c in open_roots if c.get("id") not in withdrawn_ids]
+    open_ids = {c.get("id") for c in open_roots}
     threaded = {
         (c.get("path"), c.get("line") or c.get("original_line")): c
         for c in threads
@@ -975,7 +987,9 @@ def main():
     )
     approved = bool(bot) and pull.bot_verdict(bot) == "APPROVED"
     open_points = (
-        open_points_block(threads, bot, args.repo, args.pr, approved=approved)
+        open_points_block(
+            threads, bot, args.repo, args.pr, approved=approved, withdrawn=withdrawn_ids
+        )
         if bot
         else ""
     )
