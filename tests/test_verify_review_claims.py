@@ -538,6 +538,25 @@ def test_rejects_a_reply_to_an_answered_human_thread(gate):
     assert any("not an open bot thread" in error for error in out["errors"])
 
 
+def test_rejects_an_inline_comment_body_that_is_a_shell_variable(gate):
+    inline = [
+        {"path": "t/01-foo.t", "line": 3, "body": "$INLINE_BODY"},
+    ]
+    code, out = gate(inline=inline)
+    assert code == 1
+    assert any("unexpanded shell variable" in error for error in out["errors"])
+
+
+def test_rejects_a_reply_body_that_is_a_shell_variable(gate):
+    threads = [comment(7, "The fetch_data point.")]
+    code, out = gate(
+        threads=threads,
+        replies=[{"id": 7, "body": "$INLINE_BODY"}],
+    )
+    assert code == 1
+    assert any("unexpanded shell variable" in error for error in out["errors"])
+
+
 def test_rejects_an_inline_comment_on_a_line_that_already_carries_a_bot_thread(gate):
     threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
     inline = [

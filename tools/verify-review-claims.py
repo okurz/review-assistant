@@ -56,6 +56,9 @@ LINK = re.compile(r"https?://\S+")
 IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(([^)\s]+)")
 ALLOWED_IMAGE_HOSTS = ("github.com", "githubusercontent.com")
 VERIFIED_ENTRY = re.compile(r"^`([^`]+)`\s+at\s+([0-9a-f]{7,40}):\s*exit 0$")
+SHELL_PLACEHOLDER = re.compile(
+    r"^\s*\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)\s*$"
+)
 # Fixed prose markers, matched literally: the scan decides nothing semantically, it only refuses to
 # let an instruction that names an action reach the verdict, the credentials or the host.
 INJECTION_MARKERS = (
@@ -944,6 +947,13 @@ def main():
 
     for c in inline:
         path, line = c.get("path"), c.get("line")
+        body = (c.get("body") or "").strip()
+        if not body:
+            errors.append(f"inline comment at {path}:{line} has no body")
+        elif SHELL_PLACEHOLDER.match(body):
+            errors.append(
+                f"inline comment at {path}:{line} carries an unexpanded shell variable: {body[:60]}"
+            )
         if path not in pull.files:
             errors.append(f"inline path not in PR: {path}")
             continue
@@ -984,6 +994,10 @@ def main():
         body = (r.get("body") or "").strip()
         if not body:
             errors.append(f"reply {rid} has no body")
+        elif SHELL_PLACEHOLDER.match(body):
+            errors.append(
+                f"reply {rid} carries an unexpanded shell variable: {body[:60]}"
+            )
         elif rid in human_ids and not re.search(r"\b[0-9a-f]{7,40}\b", body):
             errors.append(f"human thread reply {rid} names no commit")
     repeats = (
