@@ -36,7 +36,9 @@ private skills.
   `deferred.json`, `waits.csv`, the shared `census.json` snapshot and lock, shallow
   clones and `cycle.log`. One shard refreshes the census per 300-second TTL under the
   lock; the other shards reuse the snapshot, with a bounded stale fallback when the
-  refresh fails.
+  refresh fails. The manifest requests 10GiB because shallow clones and retained logs
+  can approach 2GB; if the cluster cannot expand the PVC online, create a larger PVC,
+  copy the directory into it, and update the Deployment's `state` volume claim.
 - GitHub reads retry transient 5xx failures with short backoff and rate-limit failures
   with `Retry-After`, the GraphQL reset time, or exponential backoff with jitter. Review
   posts and replies are never retried in the same cycle.

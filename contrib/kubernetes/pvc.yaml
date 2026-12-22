@@ -8,4 +8,4 @@ spec:
   storageClassName: REPLACE_ME
   resources:
     requests:
-      storage: 2Gi
+      storage: 10Gi
