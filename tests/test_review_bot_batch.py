@@ -3403,39 +3403,38 @@ def test_run_review_points_the_report_at_the_log_dir(sut, tmp_path, mocker):
     )
 
 
-def test_checks_pending_treats_an_unapproved_ci_run_as_pending(sut):
+def test_checks_pending_treats_a_held_workflow_run_as_pending(sut):
     runs = [
-        {"name": "ci", "status": "completed", "conclusion": "action_required"},
         {
-            "name": ".github/workflows/checklist.yml",
+            "name": "Various Checks",
             "status": "completed",
-            "conclusion": "success",
+            "conclusion": "action_required",
         },
+        {"name": "Perl author tests", "status": "completed", "conclusion": "success"},
     ]
 
     assert sut.checks_pending(runs) is True
 
 
-def test_checks_pending_treats_a_running_ci_run_as_pending(sut):
+def test_checks_pending_treats_a_running_workflow_run_as_pending(sut):
     assert (
         sut.checks_pending(
-            [{"name": "ci", "status": "in_progress", "conclusion": None}]
+            [{"name": "YAML-lint", "status": "in_progress", "conclusion": None}]
         )
         is True
     )
 
 
-def test_checks_pending_treats_a_missing_ci_run_as_pending(sut):
-    assert (
-        sut.checks_pending(
-            [{"name": "Checklist job", "status": "completed", "conclusion": "success"}]
-        )
-        is True
-    )
+def test_checks_pending_treats_no_workflow_runs_as_pending(sut):
+    assert sut.checks_pending([]) is True
 
 
-def test_checks_pending_is_false_once_ci_finished(sut):
-    runs = [{"name": "ci", "status": "completed", "conclusion": "failure"}]
+def test_checks_pending_is_false_once_non_ci_workflow_runs_finished(sut):
+    runs = [
+        {"name": "Various Checks", "status": "completed", "conclusion": "success"},
+        {"name": "Perl author tests", "status": "completed", "conclusion": "failure"},
+        {"name": "PR #244", "status": "completed", "conclusion": "success"},
+    ]
 
     assert sut.checks_pending(runs) is False
 

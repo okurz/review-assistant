@@ -1214,15 +1214,14 @@ def head_runs(repo: str, head: str) -> list[dict[str, Any]]:
     return list(json.loads(res.stdout or "{}").get("workflow_runs") or [])
 
 
-def checks_pending(
-    runs: list[dict[str, Any]], *, pr_workflows: frozenset[str] = frozenset({"ci"})
-) -> bool:
+def checks_pending(runs: list[dict[str, Any]]) -> bool:
     """Tell whether a head still waits on CI that a human has not yet released or that has not finished.
 
     A run held for approval shows as ``action_required`` and produces no check run, so the check rollup
-    cannot see it; the run list is the source of truth.
+    cannot see it; the run list is the source of truth. Repositories name their PR workflows
+    differently, so any workflow run of the head counts.
     """
-    if not any(run.get("name") in pr_workflows for run in runs):
+    if not runs:
         return True
     return any(
         run.get("status") in PENDING_RUN_STATES
