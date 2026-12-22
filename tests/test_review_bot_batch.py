@@ -515,8 +515,15 @@ def make_state(sut, *, head="h", **fields: Any):
     return sut.PrState(head=head, **fields)
 
 
-def make_outcome(sut, *, ok: bool, skipped: bool = False, log: str = "/log/1"):
-    return sut.ReviewOutcome(ok=ok, skipped=skipped, log=Path(log))
+def make_outcome(
+    sut,
+    *,
+    ok: bool,
+    skipped: bool = False,
+    deferred: bool = False,
+    log: str = "/log/1",
+):
+    return sut.ReviewOutcome(ok=ok, skipped=skipped, deferred=deferred, log=Path(log))
 
 
 def write_log(handle: Any, text: str) -> MagicMock:
@@ -1515,6 +1522,7 @@ def test_run_review_treats_a_deferred_session_as_skipped(sut, tmp_path, mocker):
     )
     assert outcome.ok is True
     assert outcome.skipped is True
+    assert outcome.deferred is True
 
 
 def test_run_review_reports_a_skipped_session(sut, tmp_path, mocker):
@@ -1531,6 +1539,7 @@ def test_run_review_reports_a_skipped_session(sut, tmp_path, mocker):
     )
     assert outcome.ok is True
     assert outcome.skipped is True
+    assert outcome.deferred is False
 
 
 def test_run_review_dispatches_to_the_selected_runner(sut, tmp_path, mocker):
@@ -3563,6 +3572,55 @@ def test_review_candidate_records_a_skip_once_ci_finished(sut, mocker, tmp_path)
 
     head, stamp = sut.skip_record(skips["openSUSE/qem-bot#744"])
     assert (head, len(stamp)) == ("9bf1372", len("2026-12-04T20:00:00Z"))
+
+
+def test_review_candidate_defers_an_explicit_deferred_outcome_when_ci_looks_green(
+    sut, mocker, tmp_path
+):
+    cand = make_candidate(sut, number=744, repo="os-autoinst/openQA")
+    deferrals: dict[str, dict[str, str]] = {}
+    mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
+    mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, skipped=True, deferred=True),
+    )
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[
+            {"name": "Checklist job", "status": "completed", "conclusion": "success"}
+        ],
+    )
+    mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
+    args = argparse.Namespace(
+        runner="pi",
+        dry_run=True,
+        model="",
+        auto=False,
+        runner_args=[],
+        timeout=1,
+        no_post=True,
+        no_clone=False,
+        roots=[],
+        log_dir="",
+    )
+
+    sut.review_candidate(
+        cand,
+        make_state(sut, head="3f987d4"),
+        ("C3", "2026-01-01T00:00:00Z"),
+        args=args,
+        checkouts={},
+        log_dir=tmp_path,
+        login="bot",
+        skips={},
+        cache=tmp_path,
+        deferrals=deferrals,
+    )
+
+    assert deferrals["os-autoinst/openQA#744"]["head"] == "3f987d4"
+    assert not (tmp_path / sut.SKIP_LEDGER).exists()
 
 
 def test_deferral_active_holds_the_same_head_inside_the_cooldown(sut):

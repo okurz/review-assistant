@@ -271,6 +271,7 @@ class ReviewOutcome:
     log: Path
     reason: str = ""
     withheld: bool = False
+    deferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -2200,7 +2201,8 @@ def run_review(
         return ReviewOutcome(ok=False, skipped=False, log=log, reason=reason)
     output = log.read_text(encoding="utf-8", errors="replace")
     ok = review_succeeded(returncode, output) and not changed
-    skipped = (review_skipped(output) or review_deferred(output)) and not changed
+    deferred = review_deferred(output) and not changed
+    skipped = (review_skipped(output) or deferred) and not changed
     withheld = review_withheld(output) and not changed and not skipped
     return ReviewOutcome(
         ok=ok and not withheld,
@@ -2208,6 +2210,7 @@ def run_review(
         log=log,
         reason=reason,
         withheld=withheld,
+        deferred=deferred,
     )
 
 
@@ -2615,7 +2618,9 @@ def track_outcome(
     if outcome.withheld:
         record_skip(cache / SKIP_LEDGER, cand, state, skips)
         return False, False
-    pending = outcome.skipped and checks_pending(head_runs(cand.repo, state.head))
+    pending = outcome.skipped and (
+        outcome.deferred or checks_pending(head_runs(cand.repo, state.head))
+    )
     held = deferrals.get(skip_key(cand.repo, cand.number)) or {}
     count = int(held.get("count", 0)) if held.get("head") == state.head else 0
     deferred = pending and 1 + count < DEFER_PARK_AFTER
