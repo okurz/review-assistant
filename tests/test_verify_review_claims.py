@@ -1241,6 +1241,27 @@ def test_allows_an_approval_on_a_head_the_bot_already_blocks(gate):
     assert code == 0, out["errors"]
 
 
+def test_an_approval_supersedes_a_stale_block_on_another_commit(gate):
+    reviews = [
+        {
+            "author": {"login": BOT},
+            "state": "APPROVED",
+            "commit": {"oid": HEAD},
+            "submittedAt": "2026-12-15T19:58:24Z",
+        },
+        {
+            "author": {"login": BOT},
+            "state": "CHANGES_REQUESTED",
+            "commit": {"oid": "old"},
+            "submittedAt": "2026-12-16T12:51:19Z",
+        },
+    ]
+
+    code, out = gate(event="APPROVE", view=pr_view(reviews=reviews))
+
+    assert code == 0, out["errors"]
+
+
 def test_allows_a_comment_on_a_head_the_bot_already_blocks(gate):
     code, out = gate(event="COMMENT", bot_verdict="block")
 

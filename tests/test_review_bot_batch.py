@@ -559,6 +559,25 @@ def test_pr_state_detects_stale_block(sut, mocker):
     assert state.block_live is False
 
 
+def test_pr_state_detects_an_older_approval_under_a_stale_block(sut, mocker):
+    view = MagicMock(returncode=0, stdout="abc123", stderr="")
+    reviews = MagicMock(
+        returncode=0,
+        stdout=(
+            "os-autoinst-review\tAPPROVED\tabc123\n"
+            "os-autoinst-review\tCHANGES_REQUESTED\told\n"
+        ),
+        stderr="",
+    )
+    mocker.patch.object(sut, "run", side_effect=[view, reviews])
+    state = sut.pr_state(make_candidate(sut), "os-autoinst-review")
+    assert state.reviewed_on_head is True
+    assert state.has_bot_block is True
+    assert state.block_live is False
+    assert state.decisive_state == "CHANGES_REQUESTED"
+    assert state.decisive_commit == "old"
+
+
 def test_pr_state_detects_block_on_head(sut, mocker):
     view = MagicMock(returncode=0, stdout="abc123", stderr="")
     reviews = MagicMock(
