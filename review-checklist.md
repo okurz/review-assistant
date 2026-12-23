@@ -2,6 +2,15 @@
 
 Distilled from `review-learnings.md`. Read by `/pre-push-review` and `/address-review`. Keep each item one line, phrased as a question; merge or prune instead of growing.
 
+## Approach and business logic
+
+- Does the Motivation name the measured symptom (counts, sample) and the production-observable signal the code reads, and does that signal exist for the reported case?
+- Does a guard or dedup predicate read a source that can observe the artifact before it produced output (e.g. job-derived stats cannot see a jobless scheduled product)?
+- Does the change reverse a deliberate behaviour from an earlier commit/ticket (e.g. a non-fatal skip), named in the commit body and code comment?
+- Does a new failure path feed an external retrier or loop (CI retries, bot loops) that would repeat side-effecting calls and recreate the noise the change targets?
+- Was expected impact checked against production data (how many observed cases fall in the new branch), not only tests?
+- Does the hook or parameter exist in the deployed/upstream API rather than only in the ticket's wording?
+
 ## Reuse and consistency
 
 - Does the codebase already solve this (helper, query pattern like `WITH RECURSIVE`, module — check the class's inheritance chain, e.g. `network_console::ssh_port`, before inlining its expression)? `grep` before accepting new code, `grep` every new method/parameter outside `t/` — a helper only tests call is dead code, even when a follow-up PR is meant to use it — and verify a Design Choices claim of resolving something "instead of duplicating" against the diff, not against the prose.
