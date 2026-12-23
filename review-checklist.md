@@ -42,6 +42,7 @@ Distilled from `review-learnings.md`. Read by `/pre-push-review` and `/address-r
 - Are SQL subqueries, CTEs, and `count()`/`max()`/`GROUP BY` aggregate queries on filtered resultsets (including ones behind public endpoints that load all rows of a table and build `IN` lists in Perl) bounded by an index (`grep` `add_index`/`CREATE INDEX` for the filter columns, check the deployed schema), and are multiple counts merged into one aggregate with `count(*) FILTER (WHERE …)` instead of separate `count()` calls (correlated `EXISTS` over unconstrained `IN`)?
 - Does a setting read in a shared base class leak into subclasses targeting a different host (e.g. hypervisor `sshVirtsh` inheriting SUT `sshXtermVt`)?
 - Does a guard on externally sourced data (file, JSON, API response) validate each field the consumer dereferences, not only the top-level container, and does a test feed every malformed shape (wrong container type, wrong field type, `null`), so reverting the guard fails?
+- When a refactor replaces a typed/AJAX helper with a native API (e.g. jQuery `.data()` numeric/boolean coercion vs `dataset` strings, `.attr()` vs `getAttribute()`), is the value parsed or type-preserved where arithmetic, URL building or boolean logic depends on it, and does an integration/browser test cover that path rather than only a targeted unit suite?
 
 ## Security
 
