@@ -292,7 +292,14 @@ def test_extract_pull_collects_replies_after_bot_and_negative_reactions(
         {
             "number": True,
             "repository": {"nameWithOwner": "os-autoinst/openQA"},
-            "reviewThreads": {"nodes": []},
+            "reviewThreads": {
+                "nodes": [
+                    thread(
+                        comment(LOGIN, database_id=2),
+                        comment("alice", database_id=3),
+                    )
+                ]
+            },
         },
     ],
 )
@@ -1443,6 +1450,14 @@ def test_create_proposal_pr_rejects_non_list_matching_refs(sut, conn, tmp_path, 
             {"number": "5", "html_url": "https://example.test/pull/5"},
             "returned no number",
         ),
+        (
+            {"number": True, "html_url": "https://example.test/pull/5"},
+            "returned no number",
+        ),
+        (
+            {"number": 0, "html_url": "https://example.test/pull/5"},
+            "returned no number",
+        ),
         ({"number": 5, "html_url": ["bad"]}, None),
     ],
 )
@@ -1475,6 +1490,39 @@ def test_create_proposal_pr_validates_created_pull_response(
         conn, spec, [event(sut, "e1")], 2, 1, BASE_CHECKLIST, "blob1"
     )
     assert sut.get_proposal(conn, "verbosity-short")["url"] == ""
+
+
+def test_propose_returns_coerced_url_for_created_pr(
+    sut, conn, tmp_path, monkeypatch, mocker
+):
+    sut.save_events(
+        conn,
+        [event(sut, "e1", actor="alice", pr=1), event(sut, "e2", actor="bob", pr=1)],
+    )
+    monkeypatch.setenv("REVIEW_BOT_POST", "1")
+
+    def fake_api(method, endpoint, payload=None):
+        if method == "GET" and "/contents/" in endpoint:
+            return contents_payload(BASE_CHECKLIST)
+        if method == "GET" and "/pulls?head=" in endpoint:
+            return []
+        if method == "GET" and "/git/ref/" in endpoint:
+            return {"object": {"sha": "base-sha"}}
+        if method == "GET" and "/git/matching-refs/" in endpoint:
+            return []
+        if method == "POST" and endpoint.endswith("/git/refs"):
+            return {}
+        if method == "PUT":
+            return {}
+        if method == "POST" and endpoint.endswith("/pulls"):
+            return {"number": 5, "html_url": ["bad"]}
+        raise AssertionError((method, endpoint))
+
+    mocker.patch.object(sut, "api_json", side_effect=fake_api)
+
+    result = sut.propose(conn, write_spec(tmp_path), post=True)
+
+    assert (result["status"], result["pr"], result["url"]) == ("created", 5, "")
 
 
 def test_graphql_rejects_invalid_json_and_non_objects(sut, bot_cmd, fake_subprocess):

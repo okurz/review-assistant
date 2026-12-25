@@ -473,7 +473,9 @@ def extract_pull(
     if not isinstance(repo, str) or not repo:
         return []
     number = node.get("number")
-    pr = number if isinstance(number, int) and not isinstance(number, bool) else 0
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        return []
+    pr = number
     events: list[Event] = []
     threads = connection_nodes(node.get("reviewThreads"), f"{repo}#{pr} reviewThreads")
     for thread in threads:
