@@ -450,6 +450,11 @@ def nodes(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)]
 
 
+def text_field(value: Any) -> str:
+    """Return a JSON string field or an empty string."""
+    return value if isinstance(value, str) else ""
+
+
 def connection_nodes(value: Any, context: str) -> list[dict[str, Any]]:
     """Return a connection's nodes, rejecting a silently truncated page."""
     connection = mapping(value)
@@ -482,24 +487,25 @@ def extract_pull(
             continue
         first_bot = min(bot_indices)
         bot_comment_ids = {
-            comments[index].get("id")
+            bot_id
             for index in bot_indices
-            if comments[index].get("id")
+            if (bot_id := text_field(comments[index].get("id")))
         }
         thread_path = next(
-            (comment.get("path") for comment in comments if comment.get("path")), ""
+            (path for comment in comments if (path := text_field(comment.get("path")))),
+            "",
         )
         for index, comment in enumerate(comments):
-            author = mapping(comment.get("author")).get("login") or ""
-            comment_id = comment.get("databaseId") or comment.get("id") or ""
-            permalink = comment.get("url") or ""
-            created_at = comment.get("createdAt") or ""
+            author = text_field(mapping(comment.get("author")).get("login"))
+            comment_id = comment.get("databaseId") or text_field(comment.get("id"))
+            permalink = text_field(comment.get("url"))
+            created_at = text_field(comment.get("createdAt"))
             if author == bot:
                 for reaction in connection_nodes(
                     comment.get("reactions"), f"{repo}#{pr} reactions"
                 ):
-                    login = mapping(reaction.get("user")).get("login") or ""
-                    content = reaction.get("content") or ""
+                    login = text_field(mapping(reaction.get("user")).get("login"))
+                    content = text_field(reaction.get("content"))
                     if not login or login == bot or not content:
                         continue
                     events.append(
@@ -511,7 +517,7 @@ def extract_pull(
                             actor=login,
                             association="",
                             trusted=actor_trusted(conn, repo, login),
-                            target_path=comment.get("path") or thread_path,
+                            target_path=text_field(comment.get("path")) or thread_path,
                             permalink=permalink,
                             body=content,
                             created_at=created_at,
@@ -539,9 +545,9 @@ def extract_pull(
                         actor=author,
                         association=association,
                         trusted=association in TRUSTED_ASSOCIATIONS,
-                        target_path=comment.get("path") or thread_path,
+                        target_path=text_field(comment.get("path")) or thread_path,
                         permalink=permalink,
-                        body=comment.get("body") or "",
+                        body=text_field(comment.get("body")),
                         created_at=created_at,
                         signal="comment",
                     )
@@ -585,9 +591,14 @@ def collect_events(
             page_info = mapping(search.get("pageInfo"))
             if not page_info.get("hasNextPage"):
                 break
-            next_cursor = page_info.get("endCursor") or ""
-            if next_cursor == cursor:
-                break
+            next_cursor = page_info.get("endCursor")
+            if (
+                not isinstance(next_cursor, str)
+                or not next_cursor
+                or next_cursor == cursor
+            ):
+                msg = f"search pagination stalled for scope: {scope}"
+                raise FeedbackError(msg)
             cursor = next_cursor
     return inserted
 
@@ -610,7 +621,7 @@ def load_spec(path: Path) -> dict[str, Any]:
     """Read and validate a proposal spec."""
     try:
         spec = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         msg = f"cannot read proposal spec {path}: {exc}"
         raise FeedbackError(msg) from exc
     if not isinstance(spec, dict):
@@ -838,9 +849,15 @@ def set_proposal_state(conn: sqlite3.Connection, key: str, state: str) -> None:
 
 def pull_state(payload: dict[str, Any]) -> str:
     """Map a GitHub pull request payload to the proposal state."""
-    if payload.get("merged"):
+    if payload.get("merged") is True:
         return "accepted"
-    return "rejected" if payload.get("state") == "closed" else "open"
+    state = payload.get("state")
+    if state == "closed":
+        return "rejected"
+    if state == "open":
+        return "open"
+    msg = f"pull request payload has invalid state: {state!r}"
+    raise FeedbackError(msg)
 
 
 def refresh_proposal(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
@@ -1006,13 +1023,17 @@ def propose(conn: sqlite3.Connection, spec_path: Path, *, post: bool) -> dict[st
     existing_pull = find_branch_pull(spec["repo"], branch)
     if existing_pull is not None:
         state = pull_state(existing_pull)
-        url = existing_pull.get("html_url") or ""
+        number = existing_pull.get("number")
+        if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+            msg = f"branch {branch} pull request has no valid number"
+            raise FeedbackError(msg)
+        url = existing_pull.get("html_url")
         record_proposal(
             conn,
             spec,
             branch=branch,
-            pr=int(existing_pull.get("number") or 0),
-            url=url,
+            pr=number,
+            url=url if isinstance(url, str) else "",
             evidence=[event.id for event in usable],
             state=state,
         )

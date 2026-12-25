@@ -662,6 +662,11 @@ def test_load_spec_reports_unreadable_json(sut, tmp_path):
     with pytest.raises(sut.FeedbackError, match="cannot read proposal spec"):
         sut.load_spec(path)
 
+    binary = tmp_path / "binary.json"
+    binary.write_bytes(b"\xff\xfe")
+    with pytest.raises(sut.FeedbackError, match="cannot read proposal spec"):
+        sut.load_spec(binary)
+
 
 def test_select_evidence_rejects_missing_unlabeled_and_wrong_class(sut, conn, tmp_path):
     sut.save_events(conn, [event(sut, "e1", finding_class="")])
@@ -1192,7 +1197,8 @@ def test_reaction_trust_invalid_permission_json_is_false(
     assert sut.cached_trust(conn, "os-autoinst/openQA", "alice") is None
 
 
-def test_collect_events_stops_on_repeated_cursor(sut, conn, mocker):
+@pytest.mark.parametrize("cursor", ["", None])
+def test_collect_events_rejects_stalled_search_pagination(sut, conn, mocker, cursor):
     threads = (
         comment(LOGIN, database_id=2),
         comment("carol", database_id=3),
@@ -1200,18 +1206,69 @@ def test_collect_events_stops_on_repeated_cursor(sut, conn, mocker):
 
     def fake_graphql(query, **kwargs):
         if query == sut.SEARCH_QUERY:
-            return page(search_node(), has_next=True, cursor="")
+            return page(search_node(), has_next=True, cursor=cursor)
         return threads_payload(*threads)
 
     graphql = mocker.patch.object(sut, "graphql", side_effect=fake_graphql)
 
-    assert (
+    with pytest.raises(sut.FeedbackError, match="search pagination stalled"):
         sut.collect_events(
             conn, owners=[], repos=["os-autoinst/openQA"], since="2026-09-01", bot=LOGIN
         )
-        == 1
-    )
     assert graphql.call_count == 2
+
+
+def test_extract_pull_tolerates_non_string_scalar_fields(sut, conn):
+    node = pull_node(
+        thread(
+            comment(
+                LOGIN,
+                database_id=2,
+                reactions=[{"content": {"x": 1}, "user": {"login": 5}}],
+            ),
+            {
+                "id": "C_3",
+                "databaseId": 3,
+                "body": None,
+                "path": 5,
+                "createdAt": None,
+                "url": None,
+                "author": {"login": "carol"},
+                "authorAssociation": None,
+                "replyTo": None,
+                "reactions": {"nodes": []},
+            },
+        )
+    )
+
+    events = sut.extract_pull(node, LOGIN, conn)
+
+    assert [item.id for item in events] == ["reply:3"]
+    assert (
+        events[0].body,
+        events[0].association,
+        events[0].permalink,
+        events[0].created_at,
+    ) == ("", "", "", "")
+    assert events[0].target_path == "public/openqa-cli.yaml"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"state": "open", "merged": False}, "open"),
+        ({"state": "closed", "merged": False}, "rejected"),
+        ({"state": "closed", "merged": "false"}, "rejected"),
+        ({"state": "closed", "merged": True}, "accepted"),
+    ],
+)
+def test_pull_state_maps_only_strict_states(sut, payload, expected):
+    assert sut.pull_state(payload) == expected
+
+
+def test_pull_state_rejects_invalid_state(sut):
+    with pytest.raises(sut.FeedbackError, match="invalid state"):
+        sut.pull_state({"state": "merged", "merged": False})
 
 
 def test_default_since_is_a_valid_iso_date(sut):
@@ -1407,8 +1464,33 @@ def test_propose_post_threshold_failure_makes_no_github_calls(
     assert fake_subprocess.commands([bot_cmd]) == []
 
 
+@pytest.mark.parametrize(
+    ("desc", "pull"),
+    [
+        (
+            "closed",
+            {
+                "number": 9,
+                "state": "closed",
+                "merged": False,
+                "html_url": "https://example.test/pull/9",
+                "head": {"ref": "review-feedback/verbosity-short"},
+            },
+        ),
+        (
+            "invalid number",
+            {
+                "number": "9",
+                "state": "closed",
+                "merged": False,
+                "html_url": "https://example.test/pull/9",
+                "head": {"ref": "review-feedback/verbosity-short"},
+            },
+        ),
+    ],
+)
 def test_propose_post_discovers_closed_proposal_without_local_state(
-    sut, conn, tmp_path, monkeypatch, bot_cmd, fake_subprocess
+    sut, conn, tmp_path, monkeypatch, bot_cmd, fake_subprocess, desc, pull
 ):
     sut.save_events(
         conn,
@@ -1420,20 +1502,12 @@ def test_propose_post_discovers_closed_proposal_without_local_state(
         "repos/os-autoinst/review-assistant/pulls?head=os-autoinst:"
         "review-feedback/verbosity-short&state=all&per_page=10"
     )
-    fake_subprocess.on(
-        [bot_cmd, "api", endpoint],
-        stdout=json.dumps(
-            [
-                {
-                    "number": 9,
-                    "state": "closed",
-                    "merged": False,
-                    "html_url": "https://example.test/pull/9",
-                    "head": {"ref": "review-feedback/verbosity-short"},
-                }
-            ]
-        ),
-    )
+    fake_subprocess.on([bot_cmd, "api", endpoint], stdout=json.dumps([pull]))
+
+    if desc == "invalid number":
+        with pytest.raises(sut.FeedbackError, match="has no valid number"):
+            sut.propose(conn, write_spec(tmp_path), post=True)
+        return
 
     result = sut.propose(conn, write_spec(tmp_path), post=True)
 
