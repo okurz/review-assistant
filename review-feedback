@@ -362,7 +362,9 @@ def graphql(query: str, **variables: str | int) -> dict[str, Any]:
         message = first.get("message", "") if isinstance(first, dict) else ""
         msg = f"graphql refused the call: {message}"
         raise FeedbackError(msg)
-    data = payload.get("data") or {}
+    data = payload.get("data")
+    if data is None:
+        data = {}
     if not isinstance(data, dict):
         msg = "graphql returned a non-object data mapping"
         raise FeedbackError(msg)
@@ -592,6 +594,7 @@ def collect_events(
                     or not repo
                     or not isinstance(number, int)
                     or isinstance(number, bool)
+                    or number <= 0
                 ):
                     continue
                 owner, _, name = repo.partition("/")

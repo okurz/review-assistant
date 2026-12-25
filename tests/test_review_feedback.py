@@ -301,19 +301,32 @@ def test_extract_pull_collects_replies_after_bot_and_negative_reactions(
                 ]
             },
         },
+        {
+            "number": 0,
+            "repository": {"nameWithOwner": "os-autoinst/openQA"},
+            "reviewThreads": {
+                "nodes": [
+                    thread(
+                        comment(LOGIN, database_id=2),
+                        comment("alice", database_id=3),
+                    )
+                ]
+            },
+        },
     ],
 )
 def test_extract_pull_skips_malformed_nodes(sut, conn, node):
     assert sut.extract_pull(node, LOGIN, conn) == []
 
 
-def test_collect_events_skips_bool_pull_numbers(sut, conn, mocker):
+@pytest.mark.parametrize("number", [True, 0, -1])
+def test_collect_events_skips_invalid_pull_numbers(sut, conn, mocker, number):
     graphql = mocker.patch.object(
         sut,
         "graphql",
         return_value=page(
             {
-                "number": True,
+                "number": number,
                 "repository": {"nameWithOwner": "os-autoinst/openQA"},
             }
         ),
@@ -1537,13 +1550,13 @@ def test_graphql_rejects_invalid_json_and_non_objects(sut, bot_cmd, fake_subproc
     with pytest.raises(sut.FeedbackError, match="non-object JSON response"):
         sut.graphql("query")
 
-    fake_subprocess._responses.clear()
-    fake_subprocess.on(
-        [bot_cmd, "api", "graphql"], stdout=json.dumps({"data": "not-a-map"})
-    )
-
-    with pytest.raises(sut.FeedbackError, match="non-object data mapping"):
-        sut.graphql("query")
+    for bad_data in ("not-a-map", [], False, 0):
+        fake_subprocess._responses.clear()
+        fake_subprocess.on(
+            [bot_cmd, "api", "graphql"], stdout=json.dumps({"data": bad_data})
+        )
+        with pytest.raises(sut.FeedbackError, match="non-object data mapping"):
+            sut.graphql("query")
 
 
 def test_run_reports_missing_binary_and_timeout(sut, mocker):
@@ -1628,9 +1641,31 @@ def test_propose_post_threshold_failure_makes_no_github_calls(
             "https://example.test/pull/9",
         ),
         (
-            "invalid number",
+            "invalid number string",
             {
                 "number": "9",
+                "state": "closed",
+                "merged": False,
+                "html_url": "https://example.test/pull/9",
+                "head": {"ref": "review-feedback/verbosity-short"},
+            },
+            None,
+        ),
+        (
+            "invalid number bool",
+            {
+                "number": True,
+                "state": "closed",
+                "merged": False,
+                "html_url": "https://example.test/pull/9",
+                "head": {"ref": "review-feedback/verbosity-short"},
+            },
+            None,
+        ),
+        (
+            "invalid number zero",
+            {
+                "number": 0,
                 "state": "closed",
                 "merged": False,
                 "html_url": "https://example.test/pull/9",
@@ -1666,7 +1701,7 @@ def test_propose_post_discovers_closed_proposal_without_local_state(
     )
     fake_subprocess.on([bot_cmd, "api", endpoint], stdout=json.dumps([pull]))
 
-    if desc == "invalid number":
+    if expected_url is None:
         with pytest.raises(sut.FeedbackError, match="has no valid number"):
             sut.propose(conn, write_spec(tmp_path), post=True)
         return
