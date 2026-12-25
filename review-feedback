@@ -178,14 +178,14 @@ def event_from_row(row: sqlite3.Row) -> Event:
 
 
 def save_events(conn: sqlite3.Connection, events: list[Event]) -> int:
-    """Insert unseen events and return how many new rows were stored."""
-    before = conn.total_changes
-    conn.executemany(
-        """INSERT OR IGNORE INTO events
-        (id, repo, pr, kind, actor, association, trusted, target_path, permalink, body,
-         created_at, signal, finding_class)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        [
+    """Insert unseen events, refresh observed fields and return new row count."""
+    inserted = 0
+    for event in events:
+        cursor = conn.execute(
+            """INSERT OR IGNORE INTO events
+            (id, repo, pr, kind, actor, association, trusted, target_path, permalink, body,
+             created_at, signal, finding_class)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 event.id,
                 event.repo,
@@ -200,12 +200,31 @@ def save_events(conn: sqlite3.Connection, events: list[Event]) -> int:
                 event.created_at,
                 event.signal,
                 event.finding_class,
+            ),
+        )
+        inserted += cursor.rowcount
+        if cursor.rowcount == 0:
+            conn.execute(
+                """UPDATE events SET repo = ?, pr = ?, kind = ?, actor = ?, association = ?,
+                trusted = ?, target_path = ?, permalink = ?, body = ?, created_at = ?,
+                signal = ? WHERE id = ?""",
+                (
+                    event.repo,
+                    event.pr,
+                    event.kind,
+                    event.actor,
+                    event.association,
+                    int(event.trusted),
+                    event.target_path,
+                    event.permalink,
+                    event.body,
+                    event.created_at,
+                    event.signal,
+                    event.id,
+                ),
             )
-            for event in events
-        ],
-    )
     conn.commit()
-    return conn.total_changes - before
+    return inserted
 
 
 def load_events(
@@ -278,19 +297,33 @@ def store_trust(conn: sqlite3.Connection, repo: str, login: str, trusted: bool) 
 
 
 def gh_as_bot() -> str:
-    """Return the bot shim to exec: the env override, else the one this repository ships."""
-    return os.environ.get(GH_AS_BOT_ENV) or str(
-        Path(__file__).resolve().parent / "gh-as-bot"
-    )
+    """Return the bot shim to exec: env override, sibling shim, or PATH lookup."""
+    override = os.environ.get(GH_AS_BOT_ENV)
+    if override:
+        return override
+    sibling = Path(__file__).resolve().parent / "gh-as-bot"
+    return str(sibling) if sibling.exists() else "gh-as-bot"
 
 
 def run(
     cmd: list[str], *, input_text: str | None = None
 ) -> subprocess.CompletedProcess[str]:
-    """Run a command and capture its output without raising on failure."""
-    return subprocess.run(
-        cmd, input=input_text, capture_output=True, text=True, check=False
-    )
+    """Run a command with a timeout and report missing binaries cleanly."""
+    try:
+        return subprocess.run(
+            cmd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except FileNotFoundError as exc:
+        msg = f"cannot run {cmd[0]}: {exc}"
+        raise FeedbackError(msg) from exc
+    except subprocess.TimeoutExpired as exc:
+        msg = f"command timed out: {cmd[0]}"
+        raise FeedbackError(msg) from exc
 
 
 def graphql(query: str, **variables: str | int) -> dict[str, Any]:
@@ -303,11 +336,22 @@ def graphql(query: str, **variables: str | int) -> dict[str, Any]:
     if res.returncode != 0:
         msg = f"graphql call failed: {res.stderr.strip()[:200]}"
         raise FeedbackError(msg)
-    payload = json.loads(res.stdout or "{}")
+    try:
+        payload = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        msg = f"graphql returned invalid JSON: {exc}"
+        raise FeedbackError(msg) from exc
+    if not isinstance(payload, dict):
+        msg = "graphql returned a non-object JSON response"
+        raise FeedbackError(msg)
     if payload.get("errors"):
         msg = f"graphql refused the call: {payload['errors'][0].get('message', '')}"
         raise FeedbackError(msg)
-    return payload.get("data") or {}
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        msg = "graphql returned a non-object data mapping"
+        raise FeedbackError(msg)
+    return data
 
 
 def api_json(method: str, endpoint: str, payload: dict[str, Any] | None = None) -> Any:
@@ -344,20 +388,20 @@ def bot_login() -> str:
 
 
 def actor_trusted(conn: sqlite3.Connection, repo: str, login: str) -> bool:
-    """Resolve whether a reaction author has maintainer access to the repository."""
+    """Resolve maintainer access; cache only successful permission responses."""
     cached = cached_trust(conn, repo, login)
     if cached is not None:
         return cached
     res = run([gh_as_bot(), "api", f"repos/{repo}/collaborators/{login}/permission"])
-    trusted = False
-    if res.returncode == 0:
-        try:
-            trusted = (
-                json.loads(res.stdout or "{}").get("permission", "")
-                in TRUSTED_PERMISSIONS
-            )
-        except json.JSONDecodeError:
-            trusted = False
+    if res.returncode != 0:
+        return False
+    try:
+        payload = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict) or not isinstance(payload.get("permission"), str):
+        return False
+    trusted = payload["permission"] in TRUSTED_PERMISSIONS
     store_trust(conn, repo, login, trusted)
     return trusted
 
@@ -400,6 +444,11 @@ def extract_pull(
         if not bot_indices:
             continue
         first_bot = min(bot_indices)
+        bot_comment_ids = {
+            comments[index].get("id")
+            for index in bot_indices
+            if comments[index].get("id")
+        }
         thread_path = next(
             (comment.get("path") for comment in comments if comment.get("path")), ""
         )
@@ -433,6 +482,9 @@ def extract_pull(
                         )
                     )
             elif author and index > first_bot:
+                reply_to = (comment.get("replyTo") or {}).get("id")
+                if reply_to is not None and reply_to not in bot_comment_ids:
+                    continue
                 association = (comment.get("authorAssociation") or "").upper()
                 events.append(
                     Event(
@@ -469,7 +521,10 @@ def collect_events(
     for scope in search_scopes(owners, repos, bot, since):
         cursor = ""
         while True:
-            data = graphql(SEARCH_QUERY, q=scope, cursor=cursor)
+            variables: dict[str, str | int] = {"q": scope}
+            if cursor:
+                variables["cursor"] = cursor
+            data = graphql(SEARCH_QUERY, **variables)
             search = data.get("search") or {}
             for node in search.get("nodes") or []:
                 if isinstance(node, dict):
@@ -541,12 +596,22 @@ def load_spec(path: Path) -> dict[str, Any]:
     if spec["old"] == spec["new"]:
         msg = "proposal old and new lines are identical"
         raise FeedbackError(msg)
+    if "\n" in spec["title"] or "\r" in spec["title"]:
+        msg = "proposal 'title' must be one line"
+        raise FeedbackError(msg)
     if spec.get("repo") not in (None, DEFAULT_REPO):
         msg = f"proposal repo must be {DEFAULT_REPO}"
         raise FeedbackError(msg)
+    if spec.get("base") not in (None, DEFAULT_BASE):
+        msg = f"proposal base must be {DEFAULT_BASE}"
+        raise FeedbackError(msg)
     spec["repo"] = DEFAULT_REPO
-    spec["base"] = spec.get("base") or DEFAULT_BASE
-    spec["security"] = bool(spec.get("security", False))
+    spec["base"] = DEFAULT_BASE
+    security = spec.get("security", False)
+    if not isinstance(security, bool):
+        msg = "proposal security must be a boolean"
+        raise FeedbackError(msg)
+    spec["security"] = security
     evidence = spec.get("evidence")
     if evidence is not None and (
         not isinstance(evidence, list)
@@ -717,21 +782,40 @@ def set_proposal_state(conn: sqlite3.Connection, key: str, state: str) -> None:
     conn.commit()
 
 
+def pull_state(payload: dict[str, Any]) -> str:
+    """Map a GitHub pull request payload to the proposal state."""
+    if payload.get("merged"):
+        return "accepted"
+    return "rejected" if payload.get("state") == "closed" else "open"
+
+
 def refresh_proposal(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
     """Read one proposal pull request state and record accepted or rejected transitions."""
     if row["pr"] is None:
         return row["state"]
-    payload = api_json("GET", f"repos/{row['repo']}/pulls/{row['pr']}")
-    current = (payload or {}).get("state", "")
-    if (payload or {}).get("merged"):
-        state = "accepted"
-    elif current == "closed":
-        state = "rejected"
-    else:
-        state = "open"
+    endpoint = f"repos/{row['repo']}/pulls/{row['pr']}"
+    payload = api_json("GET", endpoint)
+    if not isinstance(payload, dict):
+        msg = f"api GET {endpoint} returned a non-object response"
+        raise FeedbackError(msg)
+    state = pull_state(payload)
     if state != row["state"]:
         set_proposal_state(conn, row["key"], state)
     return state
+
+
+def find_branch_pull(repo: str, branch: str) -> dict[str, Any] | None:
+    """Find a pull request for a proposal branch, including closed ones."""
+    owner = repo.split("/", 1)[0]
+    endpoint = f"repos/{repo}/pulls?head={owner}:{branch}&state=all&per_page=10"
+    payload = api_json("GET", endpoint)
+    if not isinstance(payload, list):
+        msg = f"api GET {endpoint} returned a non-list response"
+        raise FeedbackError(msg)
+    for item in payload:
+        if isinstance(item, dict) and (item.get("head") or {}).get("ref") == branch:
+            return item
+    return None
 
 
 def sync_proposals(conn: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -783,25 +867,25 @@ def create_proposal_pr(
             "branch": branch,
         },
     )
-    pull = (
-        api_json(
-            "POST",
-            f"repos/{repo}/pulls",
-            {
-                "title": f"Proposal: {spec['title']}",
-                "head": branch,
-                "base": base,
-                "body": render_body(spec, usable, actors, pulls),
-                "draft": bool(spec.get("draft", False)),
-            },
-        )
-        or {}
+    pull = api_json(
+        "POST",
+        f"repos/{repo}/pulls",
+        {
+            "title": f"Proposal: {spec['title']}",
+            "head": branch,
+            "base": base,
+            "body": render_body(spec, usable, actors, pulls),
+            "draft": bool(spec.get("draft", False)),
+        },
     )
+    if not isinstance(pull, dict) or not pull.get("number"):
+        msg = "pull request creation returned no number"
+        raise FeedbackError(msg)
     record_proposal(
         conn,
         spec,
         branch=branch,
-        pr=int(pull.get("number") or 0),
+        pr=int(pull["number"]),
         url=pull.get("html_url") or "",
         evidence=[event.id for event in usable],
     )
@@ -830,6 +914,7 @@ def propose(conn: sqlite3.Connection, spec_path: Path, *, post: bool) -> dict[st
                 "status": "skipped",
                 "reason": f"proposal already open: {existing['url']}",
             }
+        return {"status": "skipped", "reason": f"proposal {spec['key']} is {state}"}
     usable, actors, pulls = select_evidence(conn, spec)
     base_content, file_sha = fetch_file(spec["repo"], spec["file"], spec["base"])
     new_content = replace_policy_line(
@@ -852,6 +937,26 @@ def propose(conn: sqlite3.Connection, spec_path: Path, *, post: bool) -> dict[st
     if os.environ.get("REVIEW_BOT_POST") != "1":
         msg = "--post requires REVIEW_BOT_POST=1"
         raise FeedbackError(msg)
+    branch = f"review-feedback/{spec['key']}"
+    existing_pull = find_branch_pull(spec["repo"], branch)
+    if existing_pull is not None:
+        state = pull_state(existing_pull)
+        url = existing_pull.get("html_url") or ""
+        record_proposal(
+            conn,
+            spec,
+            branch=branch,
+            pr=int(existing_pull.get("number") or 0),
+            url=url,
+            evidence=[event.id for event in usable],
+            state=state,
+        )
+        reason = (
+            f"proposal already open: {url}"
+            if state == "open"
+            else f"proposal {spec['key']} was {state}"
+        )
+        return {"status": "skipped", "reason": reason}
     pull = create_proposal_pr(conn, spec, usable, actors, pulls, base_content, file_sha)
     return {
         **result,

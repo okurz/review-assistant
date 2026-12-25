@@ -107,6 +107,7 @@ def comment(
     url=None,
     created="2026-12-01T00:00:00Z",
     reactions=(),
+    reply_to=None,
 ):
     return {
         "id": f"C_{database_id}",
@@ -119,7 +120,7 @@ def comment(
         or f"https://github.com/os-autoinst/openQA/pull/1#discussion_r{database_id}",
         "author": {"login": login} if login else None,
         "authorAssociation": association,
-        "replyTo": None,
+        "replyTo": {"id": reply_to} if reply_to else None,
         "reactions": {"nodes": list(reactions)},
     }
 
@@ -168,10 +169,10 @@ def test_gh_as_bot_prefers_the_env_override(sut, bot_cmd):
     assert sut.gh_as_bot() == bot_cmd
 
 
-def test_gh_as_bot_falls_back_to_the_shim_beside_the_script(sut, monkeypatch):
+def test_gh_as_bot_falls_back_to_path_lookup(sut, monkeypatch):
     monkeypatch.delenv("REVIEW_BOT_GH_AS_BOT", raising=False)
 
-    assert sut.gh_as_bot() == str(sut.Path(sut.__file__).resolve().parent / "gh-as-bot")
+    assert sut.gh_as_bot() == "gh-as-bot"
 
 
 def test_search_scopes_cover_owners_and_repos(sut):
@@ -217,8 +218,22 @@ def test_extract_pull_collects_replies_after_bot_and_negative_reactions(
                 database_id=3,
                 body="Very verbose explanation though.",
                 association="COLLABORATOR",
+                reply_to="C_2",
             ),
-            comment("erin", database_id=4, body="Also too long.", association="NONE"),
+            comment(
+                "erin",
+                database_id=4,
+                body="Also too long.",
+                association="NONE",
+                reply_to="C_2",
+            ),
+            comment(
+                "gina",
+                database_id=6,
+                body="Human-to-human reply.",
+                association="MEMBER",
+                reply_to="C_3",
+            ),
             node="t1",
         ),
         thread(comment("frank", database_id=5, body="No bot here."), node="t2"),
@@ -299,7 +314,14 @@ def test_reaction_trust_falls_back_to_false_on_permission_error(
     events = sut.extract_pull(node, LOGIN, conn)
 
     assert events[0].trusted is False
-    assert sut.cached_trust(conn, "os-autoinst/openQA", "alice") is False
+    assert sut.cached_trust(conn, "os-autoinst/openQA", "alice") is None
+    fake_subprocess._responses.clear()
+    fake_subprocess.on(
+        [bot_cmd, "api", "repos/os-autoinst/openQA/collaborators/alice/permission"],
+        stdout=json.dumps({"permission": "write"}),
+    )
+
+    assert sut.actor_trusted(conn, "os-autoinst/openQA", "alice") is True
 
 
 def test_collect_events_pages_dedupes_and_stores_replies(sut, conn, mocker):
@@ -325,6 +347,7 @@ def test_collect_events_pages_dedupes_and_stores_replies(sut, conn, mocker):
     )
 
     assert (inserted, again) == (1, 0)
+    assert "cursor" not in graphql.call_args_list[0].kwargs
     assert graphql.call_args_list[1].kwargs["cursor"] == "c1"
     assert [item.id for item in sut.load_events(conn)] == ["reply:3"]
 
@@ -463,6 +486,10 @@ def test_parse_since_accepts_iso_dates_and_rejects_bad_values(sut):
             "file not allowed",
         ),
         ("foreign repo", {"repo": "openSUSE/mtui"}, "proposal repo must be"),
+        ("foreign base", {"base": "develop"}, "proposal base must be"),
+        ("non-boolean security", {"security": "false"}, "security must be a boolean"),
+        ("numeric security", {"security": 1}, "security must be a boolean"),
+        ("multiline title", {"title": "two\nlines"}, "'title' must be one line"),
         ("multiline old", {"old": "two\nlines"}, "must be one line"),
         ("identical lines", {"old": "Same", "new": "Same"}, "identical"),
         ("empty evidence", {"evidence": []}, "non-empty list of event ids"),
@@ -738,6 +765,8 @@ def test_propose_post_creates_branch_commit_and_pull_request(
         calls.append((method, endpoint, payload))
         if method == "GET" and "/contents/" in endpoint:
             return contents_payload(BASE_CHECKLIST)
+        if method == "GET" and "/pulls?head=" in endpoint:
+            return []
         if method == "GET" and "/git/ref/" in endpoint:
             return {"object": {"sha": "base-sha"}}
         if method == "POST" and endpoint.endswith("/git/refs"):
@@ -765,24 +794,31 @@ def test_propose_post_creates_branch_commit_and_pull_request(
             "GET",
             "repos/os-autoinst/review-assistant/contents/review-checklist.md?ref=main",
         ),
+        (
+            "GET",
+            (
+                "repos/os-autoinst/review-assistant/pulls?head=os-autoinst:"
+                "review-feedback/verbosity-short&state=all&per_page=10"
+            ),
+        ),
         ("GET", "repos/os-autoinst/review-assistant/git/ref/heads/main"),
         ("POST", "repos/os-autoinst/review-assistant/git/refs"),
         ("PUT", "repos/os-autoinst/review-assistant/contents/review-checklist.md"),
         ("POST", "repos/os-autoinst/review-assistant/pulls"),
     ]
-    ref_payload = calls[2][2]
+    ref_payload = calls[3][2]
     assert ref_payload == {
         "ref": "refs/heads/review-feedback/verbosity-short",
         "sha": "base-sha",
     }
-    put_payload = calls[3][2]
+    put_payload = calls[4][2]
     assert put_payload["branch"] == "review-feedback/verbosity-short"
     assert put_payload["sha"] == "blob1"
     assert put_payload["message"] == "docs(review): Keep finding explanations brief"
     assert base64.b64decode(put_payload["content"]).decode("utf-8") == (
         "Intro\nKeep it brief.\nTail\n"
     )
-    pr_payload = calls[4][2]
+    pr_payload = calls[5][2]
     assert pr_payload["title"] == "Proposal: Keep finding explanations brief"
     assert (pr_payload["head"], pr_payload["base"], pr_payload["draft"]) == (
         "review-feedback/verbosity-short",
@@ -816,13 +852,15 @@ def test_propose_reports_missing_base_sha(sut, conn, tmp_path, monkeypatch, mock
         [event(sut, "e1", actor="alice"), event(sut, "e2", actor="bob")],
     )
     monkeypatch.setenv("REVIEW_BOT_POST", "1")
-    mocker.patch.object(
-        sut,
-        "api_json",
-        side_effect=lambda method, endpoint, payload=None: (
-            contents_payload(BASE_CHECKLIST) if "/contents/" in endpoint else {}
-        ),
-    )
+
+    def fake_api(method, endpoint, payload=None):
+        if "/contents/" in endpoint:
+            return contents_payload(BASE_CHECKLIST)
+        if "/pulls?head=" in endpoint:
+            return []
+        return {}
+
+    mocker.patch.object(sut, "api_json", side_effect=fake_api)
 
     with pytest.raises(sut.FeedbackError, match="cannot resolve"):
         sut.propose(conn, write_spec(tmp_path), post=True)
@@ -1001,6 +1039,7 @@ def test_reaction_trust_invalid_permission_json_is_false(
     )
 
     assert sut.actor_trusted(conn, "os-autoinst/openQA", "alice") is False
+    assert sut.cached_trust(conn, "os-autoinst/openQA", "alice") is None
 
 
 def test_collect_events_stops_on_repeated_cursor(sut, conn, mocker):
@@ -1064,3 +1103,199 @@ def test_refresh_proposal_without_pr_returns_state(sut, conn):
 def test_main_sync_without_proposals_reports_no_changes(sut, state_path, capsys):
     assert sut.main(["sync", "--state", str(state_path)]) == 0
     assert "no proposal changes" in capsys.readouterr().out
+
+
+def test_graphql_rejects_invalid_json_and_non_objects(sut, bot_cmd, fake_subprocess):
+    fake_subprocess.on([bot_cmd, "api", "graphql"], stdout="not-json")
+
+    with pytest.raises(sut.FeedbackError, match="graphql returned invalid JSON"):
+        sut.graphql("query")
+
+    fake_subprocess._responses.clear()
+    fake_subprocess.on([bot_cmd, "api", "graphql"], stdout="[]")
+
+    with pytest.raises(sut.FeedbackError, match="non-object JSON response"):
+        sut.graphql("query")
+
+    fake_subprocess._responses.clear()
+    fake_subprocess.on(
+        [bot_cmd, "api", "graphql"], stdout=json.dumps({"data": "not-a-map"})
+    )
+
+    with pytest.raises(sut.FeedbackError, match="non-object data mapping"):
+        sut.graphql("query")
+
+
+def test_run_reports_missing_binary_and_timeout(sut, mocker):
+    with pytest.raises(sut.FeedbackError, match="cannot run /does/not/exist"):
+        sut.run(["/does/not/exist"])
+
+    mocker.patch.object(
+        sut.subprocess,
+        "run",
+        side_effect=sut.subprocess.TimeoutExpired("gh-as-bot", 120),
+    )
+
+    with pytest.raises(sut.FeedbackError, match="command timed out: gh-as-bot"):
+        sut.run(["gh-as-bot"])
+
+
+def test_api_json_posts_payload_on_stdin(sut, mocker):
+    fake_run = mocker.patch.object(
+        sut,
+        "run",
+        return_value=sut.subprocess.CompletedProcess([], 0, "{}", ""),
+    )
+
+    sut.api_json("POST", "repos/o/r/pulls", {"title": "x"})
+
+    args, kwargs = fake_run.call_args
+    assert args[0][-2:] == ["--input", "-"]
+    assert kwargs["input_text"] == '{"title": "x"}'
+
+
+def test_save_events_refreshes_observed_fields_and_keeps_label(sut, conn):
+    sut.save_events(
+        conn,
+        [event(sut, "e1", trusted=False, body="old", finding_class="")],
+    )
+    sut.label_events(conn, "verbosity", ["e1"])
+
+    inserted = sut.save_events(
+        conn,
+        [event(sut, "e1", trusted=True, body="new", finding_class="")],
+    )
+
+    stored = sut.load_events(conn)[0]
+    assert inserted == 0
+    assert (stored.trusted, stored.body, stored.finding_class) == (
+        True,
+        "new",
+        "verbosity",
+    )
+
+
+def test_propose_post_threshold_failure_makes_no_github_calls(
+    sut, conn, tmp_path, monkeypatch, bot_cmd, fake_subprocess
+):
+    sut.save_events(conn, [event(sut, "e1", actor="alice", pr=1)])
+    monkeypatch.setenv("REVIEW_BOT_POST", "1")
+
+    with pytest.raises(sut.FeedbackError, match="needs 2 distinct trusted reviewers"):
+        sut.propose(conn, write_spec(tmp_path), post=True)
+
+    assert fake_subprocess.commands([bot_cmd]) == []
+
+
+def test_propose_post_discovers_closed_proposal_without_local_state(
+    sut, conn, tmp_path, monkeypatch, bot_cmd, fake_subprocess
+):
+    sut.save_events(
+        conn,
+        [event(sut, "e1", actor="alice", pr=1), event(sut, "e2", actor="bob", pr=1)],
+    )
+    monkeypatch.setenv("REVIEW_BOT_POST", "1")
+    register_contents(fake_subprocess, bot_cmd)
+    endpoint = (
+        "repos/os-autoinst/review-assistant/pulls?head=os-autoinst:"
+        "review-feedback/verbosity-short&state=all&per_page=10"
+    )
+    fake_subprocess.on(
+        [bot_cmd, "api", endpoint],
+        stdout=json.dumps(
+            [
+                {
+                    "number": 9,
+                    "state": "closed",
+                    "merged": False,
+                    "html_url": "https://example.test/pull/9",
+                    "head": {"ref": "review-feedback/verbosity-short"},
+                }
+            ]
+        ),
+    )
+
+    result = sut.propose(conn, write_spec(tmp_path), post=True)
+
+    assert result == {
+        "status": "skipped",
+        "reason": "proposal verbosity-short was rejected",
+    }
+    row = sut.get_proposal(conn, "verbosity-short")
+    assert (row["state"], row["pr"], row["url"]) == (
+        "rejected",
+        9,
+        "https://example.test/pull/9",
+    )
+    assert fake_subprocess.commands([bot_cmd, "api", "-X"]) == []
+
+
+def test_find_branch_pull_rejects_non_list_and_ignores_other_heads(sut, mocker):
+    mocker.patch.object(sut, "api_json", return_value={"not": "a list"})
+    with pytest.raises(sut.FeedbackError, match="non-list response"):
+        sut.find_branch_pull("os-autoinst/review-assistant", "review-feedback/x")
+
+    other = [{"head": {"ref": "other-branch"}, "number": 1}]
+    mocker.patch.object(sut, "api_json", return_value=other)
+    assert (
+        sut.find_branch_pull("os-autoinst/review-assistant", "review-feedback/x")
+        is None
+    )
+
+
+def test_refresh_proposal_rejects_non_object_pull_response(sut, conn, mocker):
+    mocker.patch.object(sut, "api_json", return_value=["not-a-map"])
+    with pytest.raises(sut.FeedbackError, match="non-object response"):
+        sut.refresh_proposal(
+            conn,
+            {
+                "key": "k",
+                "repo": "os-autoinst/review-assistant",
+                "pr": 1,
+                "state": "open",
+            },
+        )
+
+
+def test_sync_stops_and_reports_api_failure(
+    sut, conn, tmp_path, bot_cmd, fake_subprocess
+):
+    spec = sut.load_spec(write_spec(tmp_path, key="broken-key"))
+    sut.record_proposal(
+        conn,
+        spec,
+        branch="review-feedback/broken-key",
+        pr=88,
+        url="https://example.test/pull/88",
+        evidence=["e1"],
+        state="open",
+    )
+    fake_subprocess.on(
+        [bot_cmd, "api", "repos/os-autoinst/review-assistant/pulls/88"],
+        stderr="boom",
+        returncode=1,
+    )
+
+    with pytest.raises(sut.FeedbackError, match="api GET .* failed: boom"):
+        sut.sync_proposals(conn)
+    assert sut.get_proposal(conn, "broken-key")["state"] == "open"
+
+
+def test_propose_skips_existing_proposed_state_without_pr(sut, conn, tmp_path):
+    spec = sut.load_spec(write_spec(tmp_path))
+    sut.record_proposal(
+        conn,
+        spec,
+        branch="review-feedback/verbosity-short",
+        pr=None,
+        url="",
+        evidence=[],
+        state="proposed",
+    )
+
+    result = sut.propose(conn, write_spec(tmp_path), post=False)
+
+    assert result == {
+        "status": "skipped",
+        "reason": "proposal verbosity-short is proposed",
+    }
