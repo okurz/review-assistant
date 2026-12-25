@@ -702,6 +702,17 @@ def test_owed_work_drops_a_head_the_bot_deliberately_skipped(sut):
     assert owed_from(sut, facts, skips=parked, recheck=True)[0] == [1]
 
 
+def test_a_request_from_the_bot_reopens_a_skipped_head(sut):
+    recent = (datetime.now(UTC) - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    parked = {"os-autoinst/openQA#1": f"h1@{recent}"}
+    requested = make_facts(
+        sut, number=1, head="h1", human=recent, requested=("os-autoinst-review",)
+    )
+    unrequested = make_facts(sut, number=1, head="h1", human=recent)
+    assert owed_from(sut, [requested], skips=parked)[0] == [1]
+    assert owed_from(sut, [unrequested], skips=parked)[0] == []
+
+
 def test_a_human_answer_after_the_skip_owes_a_review_again(sut):
     answered = [make_facts(sut, number=1, head="h1", human="2026-11-06T00:00:00Z")]
     parked = {"os-autoinst/openQA#1": "h1@2026-11-05T00:00:00Z"}
@@ -753,6 +764,41 @@ def test_owed_work_recheck_adds_the_c5_class(sut):
     assert owed_from(sut, facts)[0] == []
     assert owed_from(sut, facts, recheck=True)[1] == {
         ("os-autoinst/openQA", 1): ("C5", "2026-11-15T00:00:00Z")
+    }
+
+
+def test_owed_work_request_adds_the_c5_class(sut):
+    covered = [("APPROVED", "h1", "2026-11-15T00:00:00Z")]
+    facts = [
+        make_facts(
+            sut,
+            number=1,
+            updated="2026-11-20T00:00:00Z",
+            reviews=covered,
+            requested=("os-autoinst-review",),
+        )
+    ]
+    assert owed_from(sut, facts)[0] == [1]
+    assert owed_from(sut, facts)[1] == {
+        ("os-autoinst/openQA", 1): ("C5", "2026-11-20T00:00:00Z")
+    }
+
+
+def test_owed_work_request_keeps_existing_classes_ahead_of_c5(sut):
+    moved = [("CHANGES_REQUESTED", "old", "2026-11-01T00:00:00Z")]
+    facts = [
+        make_facts(sut, number=1, reviews=moved, requested=("os-autoinst-review",)),
+        make_facts(
+            sut,
+            number=2,
+            created="2026-08-19T00:00:00Z",
+            updated="2026-11-20T00:00:00Z",
+            requested=("os-autoinst-review",),
+        ),
+    ]
+    assert owed_from(sut, facts)[1] == {
+        ("os-autoinst/openQA", 1): ("C1", "2026-11-15T00:00:00Z"),
+        ("os-autoinst/openQA", 2): ("C4", "2026-08-19T00:00:00Z"),
     }
 
 
@@ -878,6 +924,21 @@ def test_review_command_block_live_appends_the_flag(sut, tmp_path):
     assert sut.review_command(
         cand, tmp_path, runner="opencode", dry_run=True, block_live=True
     )[-1].endswith("--dry-run --block-live --no-test-run")
+
+
+def test_review_command_requested_appends_the_flag_only_when_set(sut, tmp_path):
+    cand = make_candidate(sut, number=7)
+    assert sut.review_command(
+        cand, tmp_path, dry_run=False, block_live=True, requested=True
+    )[-1].endswith("--post --block-live --requested --no-test-run")
+    assert sut.review_command(
+        cand, tmp_path, runner="opencode", dry_run=True, requested=True
+    )[-1].endswith("--dry-run --requested --no-test-run")
+    assert "--requested" not in sut.review_command(cand, tmp_path, dry_run=False)[-1]
+    assert (
+        "--requested"
+        not in sut.review_command(cand, tmp_path, runner="opencode", dry_run=True)[-1]
+    )
 
 
 def test_review_command_names_no_comment_flag(sut, tmp_path):
@@ -1944,6 +2005,42 @@ def test_main_logs_the_per_author_counts(sut, tmp_path, mocker, cache, capsys):
     write_ledger(sut, cache, [ledger_row(sut, number=1)])
     review_one(sut, mocker, tmp_path, make_facts(sut, number=1, author="okurz"))
     assert "quota  author okurz  1 review(s) in 24h" in capsys.readouterr().err
+
+
+def test_main_marks_a_review_requested_from_the_bot(sut, mocker, tmp_path):
+    run_review = review_one(
+        sut, mocker, tmp_path, make_facts(sut, number=1, requested=("bot",))
+    )
+    assert run_review.call_args.kwargs["requested"] is True
+
+
+def test_main_leaves_a_request_for_someone_else_unmarked(sut, mocker, tmp_path):
+    run_review = review_one(
+        sut, mocker, tmp_path, make_facts(sut, number=1, requested=("okurz",))
+    )
+    assert run_review.call_args.kwargs["requested"] is False
+
+
+def test_review_candidate_defaults_requested_false_without_facts(sut, tmp_path, mocker):
+    mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
+    run_review = mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"),
+    )
+    mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
+    sut.review_candidate(
+        make_candidate(sut),
+        make_state(sut),
+        ("C1", CUTOFF),
+        args=review_args(dry_run=True),
+        checkouts={},
+        log_dir=tmp_path,
+        login="bot",
+        skips={},
+        cache=tmp_path,
+    )
+    assert run_review.call_args.kwargs["requested"] is False
 
 
 def test_facts_from_node_carries_the_diff_size(sut):
@@ -3829,6 +3926,19 @@ def test_owed_work_reviews_a_deferred_head_after_the_cooldown(sut):
     )
 
     assert [cand.number for cand in candidates] == [3]
+
+
+def test_owed_work_holds_a_requested_head_during_its_deferral(sut):
+    facts = make_facts(sut, head="abc", repo="o/r", number=3, requested=("bot",))
+    deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T11:50:00Z"}}
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+    candidates, owed = sut.owed_work(
+        [facts], "bot", skips={}, cutoff="2026-01-01", deferrals=deferrals, now=now
+    )
+
+    assert candidates == []
+    assert owed == {}
 
 
 def test_owed_work_recheck_ignores_a_deferral(sut):

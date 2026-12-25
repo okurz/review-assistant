@@ -4,11 +4,14 @@
 Reads every open PR of the scope with one GraphQL census (100 PRs per call), keeps the ones the
 bot owes a review, and ranks them by the age of that obligation: C1 a head the bot's last decisive
 review does not cover, C2 human activity after a verdict on the current head, C3 never reviewed and
-fresh, C4 never reviewed and stale, C5 nothing owed but asked for with ``--recheck``. A cycle
-fills its slots by class with reserved slots for C3/C4 so no class starves, and appends the wait
+fresh, C4 never reviewed and stale, C5 nothing owed but asked for with ``--recheck`` or an
+explicit review request from the bot. A cycle fills its slots by class with reserved slots for
+C3/C4 so no class starves, and appends the wait
 per PR to ``<cache>/waits.csv``. Drafts without a review request from the bot, bot-authored PRs and
 heads the bot already covered are dropped; a draft someone asked the bot to review is eligible,
-because the request is the opt-in and GitHub clears it when the bot submits its review.
+because the request is the opt-in and GitHub clears it when the bot submits its review. A review
+request from the bot also overrides the skip ledger for that head and yields a C5 obligation when
+no C1-C4 class applies, so the request always produces a session.
 ``--only-blocked`` narrows the batch to the PRs the bot still blocks. One review
 session runs serially in the matching local checkout; a PR the bot still blocks on this head is told
 so with ``--block-live``: it approves a point that is resolved or withdrawn and comments only on one
@@ -16,7 +19,9 @@ that still blocks, so no second block is stacked. A new head gets a full verdict
 dismisses its earlier blocks, so the newer verdict is what supersedes them; a withdrawal that stays a
 comment does not exist for the forge. A session that finds nothing new posts
 no review and ends with ``--- REVIEW SKIPPED``; its head is recorded in ``<cache>/skipped.json``
-so a later cycle does not ask again. A skip is recorded only once the head's CI is finished:
+so a later cycle does not ask again, unless the PR carries a review request from the bot, which
+also gets ``--requested`` in the session so it posts its own independent verdict. A skip is
+recorded only once the head's CI is finished:
 while a workflow run of the head is held for approval (``action_required``) or still running, the
 cycle prints ``defer`` and records the head in ``<cache>/deferred.json`` instead, and
 ``--defer-retry`` (default 1800 s) keeps it from costing a session every cycle; after
@@ -1137,6 +1142,11 @@ def format_wait(seconds: float) -> str:
     return f"{seconds:.0f}s"
 
 
+def review_requested(facts: PrFacts, login: str) -> bool:
+    """Return whether the PR asks the bot login for a review."""
+    return login in facts.requested_reviewers
+
+
 def obligation(facts: PrFacts, *, cutoff: str) -> tuple[str, str] | None:
     """Return the urgency class of a PR and the moment the bot came to owe it, None when nothing is owed.
 
@@ -1505,19 +1515,21 @@ def owed_work(
 ) -> tuple[list[Candidate], dict[tuple[str, int], tuple[str, str]]]:
     """Return the PRs that owe the bot work and, per PR, the urgency class and the owed-since stamp.
 
-    A draft owes nothing unless someone asked the bot to review it, and a request this cycle cannot
-    act on (head already covered, head skipped or deferred, quota) stays pending: it belongs to the
-    requester, and clearing it would hide their intent. Nothing in this cycle removes a request;
-    GitHub clears it when the bot submits its review.
+    A request from the bot login makes a draft eligible, overrides the skip ledger for the head and
+    keeps the PR owed as C5 when no C1-C4 class applies. A request this cycle cannot act on (head
+    deferred, quota) stays pending: it belongs to the requester, and clearing it would hide their
+    intent. Nothing in this cycle removes a request; GitHub clears it when the bot submits its
+    review.
     """
     owed: dict[tuple[str, int], tuple[str, str]] = {}
     clock = now or datetime.now(UTC)
     for facts in found:
+        requested = review_requested(facts, login)
         if facts.author == login or (
             not include_bots and facts.author.endswith("[bot]")
         ):
             continue
-        if facts.is_draft and login not in facts.requested_reviewers:
+        if facts.is_draft and not requested:
             continue
         if shard and facts.number % shard[1] != shard[0] % shard[1]:
             continue
@@ -1525,7 +1537,7 @@ def owed_work(
         if only_blocked and not state.has_bot_block:
             continue
         skip = skips.get(skip_key(facts.repo, facts.number), "")
-        if not recheck and skip and skip_holds(facts, skip):
+        if not recheck and not requested and skip and skip_holds(facts, skip):
             continue
         held = (deferrals or {}).get(skip_key(facts.repo, facts.number))
         if not recheck and deferral_active(
@@ -1533,7 +1545,7 @@ def owed_work(
         ):
             continue
         due = obligation(facts, cutoff=cutoff) or (
-            ("C5", facts.updated_at) if recheck else None
+            ("C5", facts.updated_at) if recheck or requested else None
         )
         if due:
             owed[facts.repo, facts.number] = due
@@ -1755,6 +1767,7 @@ def review_command(
     model: str = "",
     auto: bool = False,
     block_live: bool = False,
+    requested: bool = False,
     extra_args: list[str] | None = None,
     out_dir: Path | None = None,
     worktree: Path | None = None,
@@ -1768,6 +1781,7 @@ def review_command(
     )
     # The unattended session runs no command from the PR: the diff decides, never an execution.
     suffix = " --block-live" if block_live else ""
+    suffix += " --requested" if requested else ""
     suffix += " --no-test-run"
     extra = extra_args or []
     if runner == "opencode":
@@ -2142,6 +2156,7 @@ def run_review(
     model: str = "",
     auto: bool = False,
     block_live: bool = False,
+    requested: bool = False,
     extra_args: list[str] | None = None,
     log_dir: Path,
     timeout: float,
@@ -2169,6 +2184,7 @@ def run_review(
         model=model,
         auto=auto,
         block_live=block_live,
+        requested=requested,
         extra_args=extra_args,
         out_dir=log_dir,
         worktree=worktree,
@@ -2645,6 +2661,7 @@ def review_candidate(
     cache: Path,
     deferrals: dict[str, dict[str, Any]] | None = None,
     facts: PrFacts | None = None,
+    requested: bool = False,
 ) -> bool:
     """Review one candidate and return whether its head now needs no further review."""
     label = f"{owed[0]} {format_wait(wait_seconds(owed[1]))}"
@@ -2664,6 +2681,8 @@ def review_candidate(
             model=args.model,
             auto=args.auto,
             block_live=state.block_live,
+            requested=requested
+            or (facts is not None and review_requested(facts, login)),
             extra_args=args.runner_args,
             log_dir=log_dir,
             timeout=args.timeout,
@@ -2771,6 +2790,7 @@ def review_selected(
             deferrals=deferrals or {},
             cache=cache,
             facts=facts_by_pr.get((cand.repo, cand.number)),
+            requested=review_requested(facts, login) if facts else False,
         ):
             failures += 1
     return failures

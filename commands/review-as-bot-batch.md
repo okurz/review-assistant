@@ -34,5 +34,7 @@ one nested review session per PR (`pi -p "/review-as-bot <url> --post"`, or
 `opencode run --command review-as-bot "<url> --post"` with `--runner opencode`). A session that
 finds nothing new prints `--- REVIEW SKIPPED` and posts nothing: the driver counts that as success,
 prints `skip` for the PR and records its head in `~/.cache/review-bot/skipped.json` so the next
-cycle does not ask again. Never post reviews yourself. If the
-driver exits non-zero, report its summary and failing log paths; do not retry those PRs.
+cycle does not ask again. A PR whose requested reviewers include the bot is owed a review even when
+its head was skipped or already reviewed: the driver passes `--requested` so the session posts its
+independent verdict despite human change requests. Never post reviews yourself. If the driver exits
+non-zero, report its summary and failing log paths; do not retry those PRs.
