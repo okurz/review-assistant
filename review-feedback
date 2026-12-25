@@ -50,27 +50,34 @@ SEARCH_QUERY = """query($q: String!, $cursor: String) {
         url
         updatedAt
         repository { nameWithOwner }
-        reviewThreads(first: 100) {
-          nodes {
-            id
-            isResolved
-            comments(first: 100) {
-              nodes {
-                id
-                databaseId
-                body
-                path
-                line
-                createdAt
-                url
-                author { login }
-                authorAssociation
-                replyTo { id }
-                reactions(first: 50) {
-                  nodes {
-                    content
-                    user { login }
-                  }
+      }
+    }
+  }
+}"""
+
+THREADS_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          comments(first: 100) {
+            nodes {
+              id
+              databaseId
+              body
+              path
+              line
+              createdAt
+              url
+              author { login }
+              authorAssociation
+              replyTo { id }
+              reactions(first: 20) {
+                nodes {
+                  content
+                  user { login }
                 }
               }
             }
@@ -206,8 +213,9 @@ def save_events(conn: sqlite3.Connection, events: list[Event]) -> int:
         if cursor.rowcount == 0:
             conn.execute(
                 """UPDATE events SET repo = ?, pr = ?, kind = ?, actor = ?, association = ?,
-                trusted = ?, target_path = ?, permalink = ?, body = ?, created_at = ?,
-                signal = ? WHERE id = ?""",
+                trusted = ?, target_path = ?, permalink = ?,
+                finding_class = CASE WHEN body = ? THEN finding_class ELSE '' END,
+                body = ?, created_at = ?, signal = ? WHERE id = ?""",
                 (
                     event.repo,
                     event.pr,
@@ -217,6 +225,7 @@ def save_events(conn: sqlite3.Connection, events: list[Event]) -> int:
                     int(event.trusted),
                     event.target_path,
                     event.permalink,
+                    event.body,
                     event.body,
                     event.created_at,
                     event.signal,
@@ -423,23 +432,36 @@ def search_scopes(
     ]
 
 
+def mapping(value: Any) -> dict[str, Any]:
+    """Return a JSON object or an empty mapping."""
+    return value if isinstance(value, dict) else {}
+
+
+def nodes(value: Any) -> list[dict[str, Any]]:
+    """Return the objects of a GraphQL connection node list."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
 def extract_pull(
     node: dict[str, Any], bot: str, conn: sqlite3.Connection
 ) -> list[Event]:
     """Extract reply and reaction events from one GraphQL pull request node."""
-    repository = node.get("repository") or {}
+    repository = mapping(node.get("repository"))
     repo = repository.get("nameWithOwner", "")
-    if not repo:
+    if not isinstance(repo, str) or not repo:
         return []
-    pr = int(node.get("number") or 0)
+    number = node.get("number")
+    pr = number if isinstance(number, int) else 0
     events: list[Event] = []
-    threads = (node.get("reviewThreads") or {}).get("nodes") or []
+    threads = nodes(mapping(node.get("reviewThreads")).get("nodes"))
     for thread in threads:
-        comments = (thread.get("comments") or {}).get("nodes") or []
+        comments = nodes(mapping(thread.get("comments")).get("nodes"))
         bot_indices = [
             index
             for index, comment in enumerate(comments)
-            if ((comment.get("author") or {}).get("login") or "") == bot
+            if (mapping(comment.get("author")).get("login") or "") == bot
         ]
         if not bot_indices:
             continue
@@ -453,13 +475,13 @@ def extract_pull(
             (comment.get("path") for comment in comments if comment.get("path")), ""
         )
         for index, comment in enumerate(comments):
-            author = (comment.get("author") or {}).get("login") or ""
+            author = mapping(comment.get("author")).get("login") or ""
             comment_id = comment.get("databaseId") or comment.get("id") or ""
             permalink = comment.get("url") or ""
             created_at = comment.get("createdAt") or ""
             if author == bot:
-                for reaction in (comment.get("reactions") or {}).get("nodes") or []:
-                    login = (reaction.get("user") or {}).get("login") or ""
+                for reaction in nodes(mapping(comment.get("reactions")).get("nodes")):
+                    login = mapping(reaction.get("user")).get("login") or ""
                     content = reaction.get("content") or ""
                     if not login or login == bot or not content:
                         continue
@@ -482,10 +504,15 @@ def extract_pull(
                         )
                     )
             elif author and index > first_bot:
-                reply_to = (comment.get("replyTo") or {}).get("id")
+                reply_to = mapping(comment.get("replyTo")).get("id")
                 if reply_to is not None and reply_to not in bot_comment_ids:
                     continue
-                association = (comment.get("authorAssociation") or "").upper()
+                association_value = comment.get("authorAssociation")
+                association = (
+                    association_value.upper()
+                    if isinstance(association_value, str)
+                    else ""
+                )
                 events.append(
                     Event(
                         id=f"reply:{comment_id}",
@@ -527,8 +554,17 @@ def collect_events(
             data = graphql(SEARCH_QUERY, **variables)
             search = data.get("search") or {}
             for node in search.get("nodes") or []:
-                if isinstance(node, dict):
-                    inserted += save_events(conn, extract_pull(node, bot, conn))
+                if not isinstance(node, dict):
+                    continue
+                repository = mapping(node.get("repository"))
+                repo = repository.get("nameWithOwner", "")
+                number = node.get("number")
+                if not isinstance(repo, str) or not repo or not isinstance(number, int):
+                    continue
+                owner, _, name = repo.partition("/")
+                threads = graphql(THREADS_QUERY, owner=owner, name=name, number=number)
+                pull = mapping(mapping(threads.get("repository")).get("pullRequest"))
+                inserted += save_events(conn, extract_pull({**node, **pull}, bot, conn))
             page_info = search.get("pageInfo") or {}
             if not page_info.get("hasNextPage"):
                 break
@@ -607,11 +643,12 @@ def load_spec(path: Path) -> dict[str, Any]:
         raise FeedbackError(msg)
     spec["repo"] = DEFAULT_REPO
     spec["base"] = DEFAULT_BASE
-    security = spec.get("security", False)
-    if not isinstance(security, bool):
-        msg = "proposal security must be a boolean"
-        raise FeedbackError(msg)
-    spec["security"] = security
+    for field, default in (("security", False), ("draft", False)):
+        value = spec.get(field, default)
+        if not isinstance(value, bool):
+            msg = f"proposal {field} must be a boolean"
+            raise FeedbackError(msg)
+        spec[field] = value
     evidence = spec.get("evidence")
     if evidence is not None and (
         not isinstance(evidence, list)
@@ -671,7 +708,7 @@ def select_evidence(
 def fetch_file(repo: str, path: str, ref: str) -> tuple[str, str]:
     """Return the decoded text and blob sha of a repository file at a ref."""
     payload = api_json("GET", f"repos/{repo}/contents/{path}?ref={ref}")
-    if not isinstance(payload, dict) or "content" not in payload:
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
         msg = f"cannot read {repo}:{path} at {ref}"
         raise FeedbackError(msg)
     try:
@@ -852,6 +889,15 @@ def create_proposal_pr(
     if not base_sha:
         msg = f"cannot resolve {repo}:{base}"
         raise FeedbackError(msg)
+    matching = api_json("GET", f"repos/{repo}/git/matching-refs/heads/{branch}")
+    if not isinstance(matching, list):
+        msg = f"cannot list branches for {repo}:{branch}"
+        raise FeedbackError(msg)
+    if any(
+        isinstance(item, dict) and item.get("ref") == f"refs/heads/{branch}"
+        for item in matching
+    ):
+        api_json("DELETE", f"repos/{repo}/git/refs/heads/{branch}")
     api_json(
         "POST",
         f"repos/{repo}/git/refs",
@@ -875,7 +921,7 @@ def create_proposal_pr(
             "head": branch,
             "base": base,
             "body": render_body(spec, usable, actors, pulls),
-            "draft": bool(spec.get("draft", False)),
+            "draft": spec["draft"],
         },
     )
     if not isinstance(pull, dict) or not pull.get("number"):
@@ -917,9 +963,7 @@ def propose(conn: sqlite3.Connection, spec_path: Path, *, post: bool) -> dict[st
         return {"status": "skipped", "reason": f"proposal {spec['key']} is {state}"}
     usable, actors, pulls = select_evidence(conn, spec)
     base_content, file_sha = fetch_file(spec["repo"], spec["file"], spec["base"])
-    new_content = replace_policy_line(
-        base_content, spec["old"], spec["new"], spec["file"]
-    )
+    replace_policy_line(base_content, spec["old"], spec["new"], spec["file"])
     result = {
         "status": "dry-run",
         "key": spec["key"],
@@ -930,7 +974,6 @@ def propose(conn: sqlite3.Connection, spec_path: Path, *, post: bool) -> dict[st
         "evidence": [event.id for event in usable],
         "old": spec["old"],
         "new": spec["new"],
-        "diff": new_content != base_content,
     }
     if not post:
         return result

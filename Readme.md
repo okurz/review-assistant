@@ -68,6 +68,24 @@ and prints the policy change by default. `--post` with `REVIEW_BOT_POST=1` opens
 request on `os-autoinst/review-assistant`; `review-feedback sync` records merged proposals as
 accepted and closed ones as rejected so the same key is not reopened.
 
+A proposal spec names one exact line replacement in a policy file:
+
+```json
+{
+  "key": "verbosity-short",
+  "title": "Keep finding explanations brief",
+  "file": "review-checklist.md",
+  "class": "verbosity",
+  "old": "Keep this line.",
+  "new": "Keep it brief.",
+  "rationale": "Reviewers called the findings verbose.",
+  "expected_effect": "Shorter findings that keep the same evidence."
+}
+```
+
+`evidence` may list event ids instead of using every event of the class; `security` and `draft` are
+booleans, and `repo`/`base` are fixed to `os-autoinst/review-assistant` and `main`.
+
 ## Test
 
 ```sh

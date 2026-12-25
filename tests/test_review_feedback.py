@@ -139,6 +139,16 @@ def pull_node(*threads, number=1, repo="os-autoinst/openQA"):
     }
 
 
+def search_node(number=1, repo="os-autoinst/openQA"):
+    return {"number": number, "repository": {"nameWithOwner": repo}}
+
+
+def threads_payload(*comments):
+    return {
+        "repository": {"pullRequest": {"reviewThreads": {"nodes": [thread(*comments)]}}}
+    }
+
+
 def thread(*comments, node="thread-1"):
     return {"id": node, "isResolved": False, "comments": {"nodes": list(comments)}}
 
@@ -260,8 +270,34 @@ def test_extract_pull_collects_replies_after_bot_and_negative_reactions(
     assert by_id["reaction:2:alice:THUMBS_DOWN"].target_path == "public/openqa-cli.yaml"
 
 
-def test_extract_pull_skips_nodes_without_a_repository(sut, conn):
-    assert sut.extract_pull({"number": 1}, LOGIN, conn) == []
+@pytest.mark.parametrize(
+    "node",
+    [
+        {"number": 1},
+        {"number": 1, "repository": "os-autoinst/openQA"},
+        {
+            "number": 1,
+            "repository": {"nameWithOwner": "os-autoinst/openQA"},
+            "reviewThreads": [],
+        },
+        {
+            "number": 1,
+            "repository": {"nameWithOwner": "os-autoinst/openQA"},
+            "reviewThreads": {"nodes": [{"comments": None}]},
+        },
+        {
+            "number": "not-an-int",
+            "repository": {"nameWithOwner": "os-autoinst/openQA"},
+        },
+    ],
+)
+def test_extract_pull_skips_malformed_nodes(sut, conn, node):
+    assert sut.extract_pull(node, LOGIN, conn) == []
+
+
+def test_queries_keep_nested_connections_within_node_budget(sut):
+    assert "reviewThreads" not in sut.SEARCH_QUERY
+    assert "reactions(first: 20)" in sut.THREADS_QUERY
 
 
 def test_reaction_trust_is_cached_per_repository_and_login(
@@ -325,17 +361,24 @@ def test_reaction_trust_falls_back_to_false_on_permission_error(
 
 
 def test_collect_events_pages_dedupes_and_stores_replies(sut, conn, mocker):
-    node = pull_node(
-        thread(comment(LOGIN, database_id=2), comment("carol", database_id=3))
+    threads = (
+        comment(LOGIN, database_id=2),
+        comment("carol", database_id=3),
     )
+    search_page_one = page(search_node(number=1), has_next=True, cursor="c1")
+    search_page_two = page(search_node(number=2), cursor="")
     graphql = mocker.patch.object(
         sut,
         "graphql",
         side_effect=[
-            page(node, has_next=True, cursor="c1"),
-            page(pull_node(number=2), cursor=""),
-            page(node, has_next=True, cursor="c1"),
-            page(pull_node(number=2), cursor=""),
+            search_page_one,
+            threads_payload(*threads),
+            search_page_two,
+            threads_payload(),
+            search_page_one,
+            threads_payload(*threads),
+            search_page_two,
+            threads_payload(),
         ],
     )
 
@@ -347,23 +390,37 @@ def test_collect_events_pages_dedupes_and_stores_replies(sut, conn, mocker):
     )
 
     assert (inserted, again) == (1, 0)
+    assert graphql.call_args_list[0].args[0] == sut.SEARCH_QUERY
     assert "cursor" not in graphql.call_args_list[0].kwargs
-    assert graphql.call_args_list[1].kwargs["cursor"] == "c1"
+    assert graphql.call_args_list[1].args[0] == sut.THREADS_QUERY
+    assert graphql.call_args_list[1].kwargs == {
+        "owner": "os-autoinst",
+        "name": "openQA",
+        "number": 1,
+    }
+    assert graphql.call_args_list[2].kwargs["cursor"] == "c1"
     assert [item.id for item in sut.load_events(conn)] == ["reply:3"]
 
 
 def test_collect_events_defaults_to_owners_and_skips_non_dict_nodes(sut, conn, mocker):
-    node = pull_node(
-        thread(comment(LOGIN, database_id=2), comment("carol", database_id=3))
+    threads = (
+        comment(LOGIN, database_id=2),
+        comment("carol", database_id=3),
     )
-    graphql = mocker.patch.object(sut, "graphql", return_value=page(None, node))
+
+    def fake_graphql(query, **kwargs):
+        if query == sut.SEARCH_QUERY:
+            return page(None, search_node())
+        return threads_payload(*threads)
+
+    graphql = mocker.patch.object(sut, "graphql", side_effect=fake_graphql)
 
     inserted = sut.collect_events(
         conn, owners=[], repos=[], since="2026-09-01", bot=LOGIN
     )
 
     assert inserted == 1
-    assert graphql.call_count == 2
+    assert graphql.call_count == 4
 
 
 def test_graphql_returns_data_and_reports_failures(sut, bot_cmd, fake_subprocess):
@@ -489,6 +546,7 @@ def test_parse_since_accepts_iso_dates_and_rejects_bad_values(sut):
         ("foreign base", {"base": "develop"}, "proposal base must be"),
         ("non-boolean security", {"security": "false"}, "security must be a boolean"),
         ("numeric security", {"security": 1}, "security must be a boolean"),
+        ("non-boolean draft", {"draft": "false"}, "draft must be a boolean"),
         ("multiline title", {"title": "two\nlines"}, "'title' must be one line"),
         ("multiline old", {"old": "two\nlines"}, "must be one line"),
         ("identical lines", {"old": "Same", "new": "Same"}, "identical"),
@@ -717,7 +775,6 @@ def test_propose_dry_run_prints_plan_without_writes(
         "evidence": ["e1", "e2"],
         "old": "Keep this line.",
         "new": "Keep it brief.",
-        "diff": True,
     }
     assert fake_subprocess.commands([bot_cmd, "api", "-X"]) == []
     assert len(fake_subprocess.commands([bot_cmd, "api"])) == 1
@@ -769,6 +826,8 @@ def test_propose_post_creates_branch_commit_and_pull_request(
             return []
         if method == "GET" and "/git/ref/" in endpoint:
             return {"object": {"sha": "base-sha"}}
+        if method == "GET" and "/git/matching-refs/" in endpoint:
+            return []
         if method == "POST" and endpoint.endswith("/git/refs"):
             return {"ref": "refs/heads/review-feedback/verbosity-short"}
         if method == "PUT" and "/contents/" in endpoint:
@@ -802,23 +861,30 @@ def test_propose_post_creates_branch_commit_and_pull_request(
             ),
         ),
         ("GET", "repos/os-autoinst/review-assistant/git/ref/heads/main"),
+        (
+            "GET",
+            (
+                "repos/os-autoinst/review-assistant/git/matching-refs/heads/"
+                "review-feedback/verbosity-short"
+            ),
+        ),
         ("POST", "repos/os-autoinst/review-assistant/git/refs"),
         ("PUT", "repos/os-autoinst/review-assistant/contents/review-checklist.md"),
         ("POST", "repos/os-autoinst/review-assistant/pulls"),
     ]
-    ref_payload = calls[3][2]
+    ref_payload = calls[4][2]
     assert ref_payload == {
         "ref": "refs/heads/review-feedback/verbosity-short",
         "sha": "base-sha",
     }
-    put_payload = calls[4][2]
+    put_payload = calls[5][2]
     assert put_payload["branch"] == "review-feedback/verbosity-short"
     assert put_payload["sha"] == "blob1"
     assert put_payload["message"] == "docs(review): Keep finding explanations brief"
     assert base64.b64decode(put_payload["content"]).decode("utf-8") == (
         "Intro\nKeep it brief.\nTail\n"
     )
-    pr_payload = calls[5][2]
+    pr_payload = calls[6][2]
     assert pr_payload["title"] == "Proposal: Keep finding explanations brief"
     assert (pr_payload["head"], pr_payload["base"], pr_payload["draft"]) == (
         "review-feedback/verbosity-short",
@@ -963,15 +1029,19 @@ def test_render_body_collapses_and_truncates_comment_text(sut, tmp_path):
 def test_main_collect_label_propose_and_sync(
     sut, state_path, tmp_path, bot_cmd, fake_subprocess, mocker, capsys
 ):
-    node = pull_node(
-        thread(
-            comment(LOGIN, database_id=2),
-            comment(
-                "carol", database_id=3, body="Too verbose.", association="COLLABORATOR"
-            ),
-        )
+    threads = (
+        comment(LOGIN, database_id=2),
+        comment(
+            "carol", database_id=3, body="Too verbose.", association="COLLABORATOR"
+        ),
     )
-    mocker.patch.object(sut, "graphql", return_value=page(node))
+
+    def fake_graphql(query, **kwargs):
+        if query == sut.SEARCH_QUERY:
+            return page(search_node())
+        return threads_payload(*threads)
+
+    mocker.patch.object(sut, "graphql", side_effect=fake_graphql)
     fake_subprocess.on([bot_cmd, "api", "user", "--jq", ".login"], stdout=f"{LOGIN}\n")
 
     assert (
@@ -1043,12 +1113,17 @@ def test_reaction_trust_invalid_permission_json_is_false(
 
 
 def test_collect_events_stops_on_repeated_cursor(sut, conn, mocker):
-    node = pull_node(
-        thread(comment(LOGIN, database_id=2), comment("carol", database_id=3))
+    threads = (
+        comment(LOGIN, database_id=2),
+        comment("carol", database_id=3),
     )
-    graphql = mocker.patch.object(
-        sut, "graphql", return_value=page(node, has_next=True, cursor="")
-    )
+
+    def fake_graphql(query, **kwargs):
+        if query == sut.SEARCH_QUERY:
+            return page(search_node(), has_next=True, cursor="")
+        return threads_payload(*threads)
+
+    graphql = mocker.patch.object(sut, "graphql", side_effect=fake_graphql)
 
     assert (
         sut.collect_events(
@@ -1056,7 +1131,7 @@ def test_collect_events_stops_on_repeated_cursor(sut, conn, mocker):
         )
         == 1
     )
-    assert graphql.call_count == 1
+    assert graphql.call_count == 2
 
 
 def test_default_since_is_a_valid_iso_date(sut):
@@ -1079,10 +1154,13 @@ def test_fetch_file_reports_missing_content_and_bad_encoding(
     endpoint = (
         "repos/os-autoinst/review-assistant/contents/review-checklist.md?ref=main"
     )
-    fake_subprocess.on([bot_cmd, "api", endpoint], stdout=json.dumps({"sha": "x"}))
-
-    with pytest.raises(sut.FeedbackError, match="cannot read"):
-        sut.fetch_file("os-autoinst/review-assistant", "review-checklist.md", "main")
+    for payload in ({"sha": "x"}, {"content": None}, {"content": 5}):
+        fake_subprocess._responses.clear()
+        fake_subprocess.on([bot_cmd, "api", endpoint], stdout=json.dumps(payload))
+        with pytest.raises(sut.FeedbackError, match="cannot read"):
+            sut.fetch_file(
+                "os-autoinst/review-assistant", "review-checklist.md", "main"
+            )
 
     fake_subprocess._responses.clear()
     fake_subprocess.on(
@@ -1103,6 +1181,62 @@ def test_refresh_proposal_without_pr_returns_state(sut, conn):
 def test_main_sync_without_proposals_reports_no_changes(sut, state_path, capsys):
     assert sut.main(["sync", "--state", str(state_path)]) == 0
     assert "no proposal changes" in capsys.readouterr().out
+
+
+def test_create_proposal_pr_deletes_orphan_branch(sut, conn, tmp_path, mocker):
+    spec = sut.load_spec(write_spec(tmp_path))
+    calls = []
+
+    def fake_api(method, endpoint, payload=None):
+        calls.append((method, endpoint, payload))
+        if method == "GET" and "/git/ref/" in endpoint:
+            return {"object": {"sha": "base-sha"}}
+        if method == "GET" and "/git/matching-refs/" in endpoint:
+            return [{"ref": "refs/heads/review-feedback/verbosity-short"}]
+        if method == "DELETE":
+            return {}
+        if method == "POST" and endpoint.endswith("/git/refs"):
+            return {}
+        if method == "PUT":
+            return {}
+        if method == "POST" and endpoint.endswith("/pulls"):
+            return {"number": 5, "html_url": "https://example.test/pull/5"}
+        raise AssertionError((method, endpoint))
+
+    mocker.patch.object(sut, "api_json", side_effect=fake_api)
+
+    sut.create_proposal_pr(
+        conn, spec, [event(sut, "e1")], 2, 1, BASE_CHECKLIST, "blob1"
+    )
+
+    endpoints = [(method, endpoint) for method, endpoint, _ in calls]
+    delete = (
+        "DELETE",
+        (
+            "repos/os-autoinst/review-assistant/git/refs/heads/"
+            "review-feedback/verbosity-short"
+        ),
+    )
+    assert delete in endpoints
+    assert endpoints.index(delete) < endpoints.index(
+        ("POST", "repos/os-autoinst/review-assistant/git/refs")
+    )
+
+
+def test_create_proposal_pr_rejects_non_list_matching_refs(sut, conn, tmp_path, mocker):
+    spec = sut.load_spec(write_spec(tmp_path))
+
+    def fake_api(method, endpoint, payload=None):
+        if "/git/ref/" in endpoint:
+            return {"object": {"sha": "base-sha"}}
+        return {"not": "a list"}
+
+    mocker.patch.object(sut, "api_json", side_effect=fake_api)
+
+    with pytest.raises(sut.FeedbackError, match="cannot list branches"):
+        sut.create_proposal_pr(
+            conn, spec, [event(sut, "e1")], 2, 1, BASE_CHECKLIST, "blob1"
+        )
 
 
 def test_graphql_rejects_invalid_json_and_non_objects(sut, bot_cmd, fake_subprocess):
@@ -1154,25 +1288,31 @@ def test_api_json_posts_payload_on_stdin(sut, mocker):
     assert kwargs["input_text"] == '{"title": "x"}'
 
 
-def test_save_events_refreshes_observed_fields_and_keeps_label(sut, conn):
+def test_save_events_refreshes_fields_and_clears_label_only_on_edit(sut, conn):
     sut.save_events(
         conn,
-        [event(sut, "e1", trusted=False, body="old", finding_class="")],
+        [event(sut, "e1", trusted=False, body="same", finding_class="")],
     )
     sut.label_events(conn, "verbosity", ["e1"])
 
     inserted = sut.save_events(
         conn,
-        [event(sut, "e1", trusted=True, body="new", finding_class="")],
+        [event(sut, "e1", trusted=True, body="same", finding_class="")],
     )
-
     stored = sut.load_events(conn)[0]
     assert inserted == 0
     assert (stored.trusted, stored.body, stored.finding_class) == (
         True,
-        "new",
+        "same",
         "verbosity",
     )
+
+    sut.save_events(
+        conn,
+        [event(sut, "e1", trusted=True, body="edited", finding_class="")],
+    )
+    stored = sut.load_events(conn)[0]
+    assert (stored.body, stored.finding_class) == ("edited", "")
 
 
 def test_propose_post_threshold_failure_makes_no_github_calls(
