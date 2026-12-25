@@ -13,6 +13,7 @@ reference implementation, not a copy of another checkout.
 |---|---|
 | `review-bot-batch` | the driver: one isolated session per PR, cycle bounds, sharding |
 | `review-bot-cleanup` | cleans up the bot's own duplicate reviews, blocks and comments |
+| `review-feedback` | collects reviewer feedback and opens evidence-gated policy proposal PRs |
 | `review-loop-supervise` | keeps N shard batches fed and replaces a stalled one |
 | `review-loop-record`, `review-loop-shim/` | cycle findings record, `gh-as-bot` shim for loop runs |
 | `pi-review-bwrap`, `review-sandbox-argv` | the sandbox: allowlist, bind list, systemd scope |
@@ -41,6 +42,7 @@ ln -sf ../../local/os-autoinst/review-assistant/review-elevated-risk.md review-e
 cd ~/bin
 ln -sf ../local/os-autoinst/review-assistant/review-bot-batch review-bot-batch
 ln -sf ../local/os-autoinst/review-assistant/review-bot-cleanup review-bot-cleanup
+ln -sf ../local/os-autoinst/review-assistant/review-feedback review-feedback
 ln -sf ../local/os-autoinst/review-assistant/review-quality review-quality
 ln -sf ../local/os-autoinst/review-assistant/review-sandbox-argv review-sandbox-argv
 ln -sf ../local/os-autoinst/review-assistant/pi-review-bwrap pi-review-bwrap
@@ -56,6 +58,15 @@ config alone reads broken links.
 
 `gh-as-bot` and `glab-as-bot` stay in [`okurz/scripts`](https://github.com/okurz/scripts): they
 carry the credentials. Tokens, model routes and `~/.cache/review-bot` stay on the host.
+
+## Feedback loop
+
+`review-feedback collect` reads bot review threads and reactions through `gh-as-bot` into
+`~/.local/state/review-assistant/feedback.sqlite`. `review-feedback label` assigns a finding class to
+selected events; `review-feedback propose --spec <file>` validates the recurring-evidence threshold
+and prints the policy change by default. `--post` with `REVIEW_BOT_POST=1` opens the proposal pull
+request on `os-autoinst/review-assistant`; `review-feedback sync` records merged proposals as
+accepted and closed ones as rejected so the same key is not reopened.
 
 ## Test
 
