@@ -1318,6 +1318,18 @@ def test_extract_pull_tolerates_non_string_scalar_fields(sut, conn):
                 "replyTo": None,
                 "reactions": {"nodes": []},
             },
+            {
+                "id": "C_5",
+                "databaseId": 5,
+                "body": "Reply with invalid container.",
+                "path": None,
+                "createdAt": None,
+                "url": None,
+                "author": {"login": "erin"},
+                "authorAssociation": None,
+                "replyTo": {"id": ["bad"]},
+                "reactions": {"nodes": []},
+            },
         )
     )
 
