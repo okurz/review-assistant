@@ -1352,6 +1352,8 @@ def test_extract_pull_tolerates_non_string_scalar_fields(sut, conn):
         ({"state": "closed", "merged": False}, "rejected"),
         ({"state": "closed", "merged": "false"}, "rejected"),
         ({"state": "closed", "merged": True}, "accepted"),
+        ({"state": "closed", "merged_at": "2026-12-01T00:00:00Z"}, "accepted"),
+        ({"state": "closed", "merged_at": 5}, "rejected"),
     ],
 )
 def test_pull_state_maps_only_strict_states(sut, payload, expected):

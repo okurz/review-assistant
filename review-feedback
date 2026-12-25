@@ -866,7 +866,8 @@ def set_proposal_state(conn: sqlite3.Connection, key: str, state: str) -> None:
 
 def pull_state(payload: dict[str, Any]) -> str:
     """Map a GitHub pull request payload to the proposal state."""
-    if payload.get("merged") is True:
+    merged_at = payload.get("merged_at")
+    if payload.get("merged") is True or (isinstance(merged_at, str) and merged_at):
         return "accepted"
     state = payload.get("state")
     if state == "closed":
