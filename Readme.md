@@ -72,14 +72,14 @@ A proposal spec names one exact line replacement in a policy file:
 
 ```json
 {
-  "key": "verbosity-short",
-  "title": "Keep finding explanations brief",
+  "key": "regex-anchor",
+  "title": "Require full-string regex anchors",
   "file": "review-checklist.md",
-  "class": "verbosity",
-  "old": "Keep this line.",
-  "new": "Keep it brief.",
-  "rationale": "Reviewers called the findings verbose.",
-  "expected_effect": "Shorter findings that keep the same evidence."
+  "class": "validation",
+  "old": "- Are regexes anchored (`/https?|ftp/` also matches `httpx`, `xftp`)?",
+  "new": "- Are regexes anchored with `\\Z` or `fullmatch` (`/https?|ftp/` also matches `httpx`, `xftp`)?",
+  "rationale": "Reviewers found a trailing newline bypasses ^...$ in spec validation.",
+  "expected_effect": "Malformed keys and classes fail before any GitHub API call."
 }
 ```
 

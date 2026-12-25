@@ -300,6 +300,84 @@ def test_queries_keep_nested_connections_within_node_budget(sut):
     assert "reactions(first: 20)" in sut.THREADS_QUERY
 
 
+@pytest.mark.parametrize(
+    ("node", "context"),
+    [
+        (
+            {
+                "number": 1,
+                "repository": {"nameWithOwner": "os-autoinst/openQA"},
+                "reviewThreads": {
+                    "pageInfo": {"hasNextPage": True},
+                    "nodes": [],
+                },
+            },
+            "reviewThreads",
+        ),
+        (
+            {
+                "number": 1,
+                "repository": {"nameWithOwner": "os-autoinst/openQA"},
+                "reviewThreads": {
+                    "nodes": [
+                        {
+                            "comments": {
+                                "pageInfo": {"hasNextPage": True},
+                                "nodes": [],
+                            }
+                        }
+                    ]
+                },
+            },
+            "comments",
+        ),
+        (
+            {
+                "number": 1,
+                "repository": {"nameWithOwner": "os-autoinst/openQA"},
+                "reviewThreads": {
+                    "nodes": [
+                        {
+                            "comments": {
+                                "nodes": [
+                                    comment(
+                                        LOGIN,
+                                        database_id=2,
+                                        reactions=[],
+                                    )
+                                ]
+                            }
+                        }
+                    ]
+                },
+            },
+            "reactions",
+        ),
+    ],
+)
+def test_extract_pull_rejects_truncated_connections(sut, conn, node, context):
+    if context == "reactions":
+        node["reviewThreads"]["nodes"][0]["comments"]["nodes"][0]["reactions"][
+            "pageInfo"
+        ] = {"hasNextPage": True}
+    with pytest.raises(
+        sut.FeedbackError, match=f"GraphQL connection truncated: .*{context}"
+    ):
+        sut.extract_pull(node, LOGIN, conn)
+
+
+def test_collect_events_ignores_malformed_search_response(sut, conn, mocker):
+    graphql = mocker.patch.object(sut, "graphql", return_value={"search": "yes"})
+
+    assert (
+        sut.collect_events(
+            conn, owners=[], repos=["os-autoinst/openQA"], since="2026-09-01", bot=LOGIN
+        )
+        == 0
+    )
+    assert graphql.call_count == 1
+
+
 def test_reaction_trust_is_cached_per_repository_and_login(
     sut, conn, bot_cmd, fake_subprocess
 ):
@@ -536,7 +614,9 @@ def test_parse_since_accepts_iso_dates_and_rejects_bad_values(sut):
     [
         ("missing title", {"title": ""}, "non-empty string 'title'"),
         ("bad key", {"key": "Bad Key"}, "invalid proposal key"),
+        ("key trailing newline", {"key": "verbosity-short\n"}, "invalid proposal key"),
         ("bad class", {"class": "Bad Class"}, "invalid finding class"),
+        ("class trailing newline", {"class": "verbosity\n"}, "invalid finding class"),
         (
             "file outside policy",
             {"file": "tools/verify-review-claims.py"},
@@ -1375,7 +1455,10 @@ def test_find_branch_pull_rejects_non_list_and_ignores_other_heads(sut, mocker):
     with pytest.raises(sut.FeedbackError, match="non-list response"):
         sut.find_branch_pull("os-autoinst/review-assistant", "review-feedback/x")
 
-    other = [{"head": {"ref": "other-branch"}, "number": 1}]
+    other = [
+        {"head": {"ref": "other-branch"}, "number": 1},
+        {"head": "bad", "number": 2},
+    ]
     mocker.patch.object(sut, "api_json", return_value=other)
     assert (
         sut.find_branch_pull("os-autoinst/review-assistant", "review-feedback/x")
@@ -1421,7 +1504,13 @@ def test_sync_stops_and_reports_api_failure(
     assert sut.get_proposal(conn, "broken-key")["state"] == "open"
 
 
-def test_propose_skips_existing_proposed_state_without_pr(sut, conn, tmp_path):
+def test_propose_recovers_existing_proposed_state_without_pr(
+    sut, conn, tmp_path, monkeypatch, mocker
+):
+    sut.save_events(
+        conn,
+        [event(sut, "e1", actor="alice", pr=1), event(sut, "e2", actor="bob", pr=1)],
+    )
     spec = sut.load_spec(write_spec(tmp_path))
     sut.record_proposal(
         conn,
@@ -1432,10 +1521,30 @@ def test_propose_skips_existing_proposed_state_without_pr(sut, conn, tmp_path):
         evidence=[],
         state="proposed",
     )
+    monkeypatch.setenv("REVIEW_BOT_POST", "1")
 
-    result = sut.propose(conn, write_spec(tmp_path), post=False)
+    def fake_api(method, endpoint, payload=None):
+        if method == "GET" and "/contents/" in endpoint:
+            return contents_payload(BASE_CHECKLIST)
+        if method == "GET" and "/pulls?head=" in endpoint:
+            return []
+        if method == "GET" and "/git/ref/" in endpoint:
+            return {"object": {"sha": "base-sha"}}
+        if method == "GET" and "/git/matching-refs/" in endpoint:
+            return []
+        if method == "POST" and endpoint.endswith("/git/refs"):
+            return {}
+        if method == "PUT":
+            return {}
+        if method == "POST" and endpoint.endswith("/pulls"):
+            return {"number": 7, "html_url": "https://example.test/pull/7"}
+        raise AssertionError((method, endpoint))
 
-    assert result == {
-        "status": "skipped",
-        "reason": "proposal verbosity-short is proposed",
-    }
+    mocker.patch.object(sut, "api_json", side_effect=fake_api)
+
+    result = sut.propose(conn, write_spec(tmp_path), post=True)
+
+    assert result["status"] == "created"
+    assert result["pr"] == 7
+    row = sut.get_proposal(conn, "verbosity-short")
+    assert (row["state"], row["pr"]) == ("open", 7)
