@@ -289,10 +289,36 @@ def test_extract_pull_collects_replies_after_bot_and_negative_reactions(
             "number": "not-an-int",
             "repository": {"nameWithOwner": "os-autoinst/openQA"},
         },
+        {
+            "number": True,
+            "repository": {"nameWithOwner": "os-autoinst/openQA"},
+            "reviewThreads": {"nodes": []},
+        },
     ],
 )
 def test_extract_pull_skips_malformed_nodes(sut, conn, node):
     assert sut.extract_pull(node, LOGIN, conn) == []
+
+
+def test_collect_events_skips_bool_pull_numbers(sut, conn, mocker):
+    graphql = mocker.patch.object(
+        sut,
+        "graphql",
+        return_value=page(
+            {
+                "number": True,
+                "repository": {"nameWithOwner": "os-autoinst/openQA"},
+            }
+        ),
+    )
+
+    assert (
+        sut.collect_events(
+            conn, owners=[], repos=["os-autoinst/openQA"], since="2026-09-01", bot=LOGIN
+        )
+        == 0
+    )
+    assert graphql.call_count == 1
 
 
 def test_queries_keep_nested_connections_within_node_budget(sut):
@@ -1218,6 +1244,28 @@ def test_collect_events_rejects_stalled_search_pagination(sut, conn, mocker, cur
     assert graphql.call_count == 2
 
 
+def test_collect_events_rejects_repeated_search_cursor(sut, conn, mocker):
+    threads = (
+        comment(LOGIN, database_id=2),
+        comment("carol", database_id=3),
+    )
+    search_cursors = []
+
+    def fake_graphql(query, **kwargs):
+        if query == sut.SEARCH_QUERY:
+            search_cursors.append(kwargs.get("cursor"))
+            return page(search_node(), has_next=True, cursor="same")
+        return threads_payload(*threads)
+
+    mocker.patch.object(sut, "graphql", side_effect=fake_graphql)
+
+    with pytest.raises(sut.FeedbackError, match="search pagination stalled"):
+        sut.collect_events(
+            conn, owners=[], repos=["os-autoinst/openQA"], since="2026-09-01", bot=LOGIN
+        )
+    assert search_cursors == [None, "same"]
+
+
 def test_extract_pull_tolerates_non_string_scalar_fields(sut, conn):
     node = pull_node(
         thread(
@@ -1238,12 +1286,24 @@ def test_extract_pull_tolerates_non_string_scalar_fields(sut, conn):
                 "replyTo": None,
                 "reactions": {"nodes": []},
             },
+            {
+                "id": "C_4",
+                "databaseId": {"bad": 1},
+                "body": None,
+                "path": None,
+                "createdAt": None,
+                "url": None,
+                "author": {"login": "dave"},
+                "authorAssociation": None,
+                "replyTo": None,
+                "reactions": {"nodes": []},
+            },
         )
     )
 
     events = sut.extract_pull(node, LOGIN, conn)
 
-    assert [item.id for item in events] == ["reply:3"]
+    assert [item.id for item in events] == ["reply:3", "reply:C_4"]
     assert (
         events[0].body,
         events[0].association,
@@ -1376,6 +1436,47 @@ def test_create_proposal_pr_rejects_non_list_matching_refs(sut, conn, tmp_path, 
         )
 
 
+@pytest.mark.parametrize(
+    ("pull", "match"),
+    [
+        (
+            {"number": "5", "html_url": "https://example.test/pull/5"},
+            "returned no number",
+        ),
+        ({"number": 5, "html_url": ["bad"]}, None),
+    ],
+)
+def test_create_proposal_pr_validates_created_pull_response(
+    sut, conn, tmp_path, mocker, pull, match
+):
+    spec = sut.load_spec(write_spec(tmp_path))
+
+    def fake_api(method, endpoint, payload=None):
+        if "/git/ref/" in endpoint:
+            return {"object": {"sha": "base-sha"}}
+        if "/git/matching-refs/" in endpoint:
+            return []
+        if endpoint.endswith("/pulls"):
+            return pull
+        if method in ("POST", "PUT"):
+            return {}
+        raise AssertionError((method, endpoint))
+
+    mocker.patch.object(sut, "api_json", side_effect=fake_api)
+
+    if match:
+        with pytest.raises(sut.FeedbackError, match=match):
+            sut.create_proposal_pr(
+                conn, spec, [event(sut, "e1")], 2, 1, BASE_CHECKLIST, "blob1"
+            )
+        return
+
+    sut.create_proposal_pr(
+        conn, spec, [event(sut, "e1")], 2, 1, BASE_CHECKLIST, "blob1"
+    )
+    assert sut.get_proposal(conn, "verbosity-short")["url"] == ""
+
+
 def test_graphql_rejects_invalid_json_and_non_objects(sut, bot_cmd, fake_subprocess):
     fake_subprocess.on([bot_cmd, "api", "graphql"], stdout="not-json")
 
@@ -1465,7 +1566,7 @@ def test_propose_post_threshold_failure_makes_no_github_calls(
 
 
 @pytest.mark.parametrize(
-    ("desc", "pull"),
+    ("desc", "pull", "expected_url"),
     [
         (
             "closed",
@@ -1476,6 +1577,7 @@ def test_propose_post_threshold_failure_makes_no_github_calls(
                 "html_url": "https://example.test/pull/9",
                 "head": {"ref": "review-feedback/verbosity-short"},
             },
+            "https://example.test/pull/9",
         ),
         (
             "invalid number",
@@ -1486,11 +1588,23 @@ def test_propose_post_threshold_failure_makes_no_github_calls(
                 "html_url": "https://example.test/pull/9",
                 "head": {"ref": "review-feedback/verbosity-short"},
             },
+            None,
+        ),
+        (
+            "invalid url",
+            {
+                "number": 9,
+                "state": "closed",
+                "merged": False,
+                "html_url": 9,
+                "head": {"ref": "review-feedback/verbosity-short"},
+            },
+            "",
         ),
     ],
 )
 def test_propose_post_discovers_closed_proposal_without_local_state(
-    sut, conn, tmp_path, monkeypatch, bot_cmd, fake_subprocess, desc, pull
+    sut, conn, tmp_path, monkeypatch, bot_cmd, fake_subprocess, desc, pull, expected_url
 ):
     sut.save_events(
         conn,
@@ -1519,7 +1633,7 @@ def test_propose_post_discovers_closed_proposal_without_local_state(
     assert (row["state"], row["pr"], row["url"]) == (
         "rejected",
         9,
-        "https://example.test/pull/9",
+        expected_url,
     )
     assert fake_subprocess.commands([bot_cmd, "api", "-X"]) == []
 

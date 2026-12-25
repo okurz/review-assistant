@@ -473,7 +473,7 @@ def extract_pull(
     if not isinstance(repo, str) or not repo:
         return []
     number = node.get("number")
-    pr = number if isinstance(number, int) else 0
+    pr = number if isinstance(number, int) and not isinstance(number, bool) else 0
     events: list[Event] = []
     threads = connection_nodes(node.get("reviewThreads"), f"{repo}#{pr} reviewThreads")
     for thread in threads:
@@ -497,7 +497,12 @@ def extract_pull(
         )
         for index, comment in enumerate(comments):
             author = text_field(mapping(comment.get("author")).get("login"))
-            comment_id = comment.get("databaseId") or text_field(comment.get("id"))
+            database_id = comment.get("databaseId")
+            comment_id = (
+                database_id
+                if isinstance(database_id, int) and not isinstance(database_id, bool)
+                else text_field(comment.get("id"))
+            )
             permalink = text_field(comment.get("url"))
             created_at = text_field(comment.get("createdAt"))
             if author == bot:
@@ -580,7 +585,12 @@ def collect_events(
                 repository = mapping(node.get("repository"))
                 repo = repository.get("nameWithOwner", "")
                 number = node.get("number")
-                if not isinstance(repo, str) or not repo or not isinstance(number, int):
+                if (
+                    not isinstance(repo, str)
+                    or not repo
+                    or not isinstance(number, int)
+                    or isinstance(number, bool)
+                ):
                     continue
                 owner, _, name = repo.partition("/")
                 if not owner or not name:
@@ -967,7 +977,7 @@ def create_proposal_pr(
         spec,
         branch=branch,
         pr=number,
-        url=pull.get("html_url") or "",
+        url=text_field(pull.get("html_url")),
         evidence=[event.id for event in usable],
     )
     return pull
@@ -1047,8 +1057,8 @@ def propose(conn: sqlite3.Connection, spec_path: Path, *, post: bool) -> dict[st
     return {
         **result,
         "status": "created",
-        "pr": int(pull.get("number") or 0),
-        "url": pull.get("html_url") or "",
+        "pr": pull["number"],
+        "url": text_field(pull.get("html_url")),
     }
 
 
