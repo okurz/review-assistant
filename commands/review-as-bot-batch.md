@@ -24,7 +24,10 @@ Translate `$ARGUMENTS` into driver flags — never pass fuzzy wording through as
   change the window): it reads the ledger only, posts nothing, and exits non-zero on a breach
 - "only what blocks", "backlog", "stale" → `--only-blocked` (blocks only), or explain that the
   driver already schedules by what the bot owes: C1 a head past the bot's verdict, C2 activity
-  after a verdict, C3/C4 never reviewed (fresh, stale), with reserved slots for C3/C4
+  after a verdict (a PR comment of the author does not count while the bot approves the head), C3/C4 never
+  reviewed (fresh, stale), with reserved slots for C3/C4. A new head waits 10 minutes after its last
+  commit. C4 leaves out a PR untouched for 60 days or marked as not ready by its title or a label,
+  unless the bot was asked for a review
 
 Then run `review-bot-batch <flags>` and relay its stderr summary unchanged. The driver reads the
 whole scope with one GraphQL census, keeps the PRs that owe the bot a review, filters drafts nobody
