@@ -254,6 +254,23 @@ def test_argv_ends_with_the_worktree_and_the_command(sut, tmp_path, agent_dir, s
     assert argv[-4:] == ["pi", "--no-mcp", "-p", "x"]
 
 
+def test_the_session_takes_no_instruction_file_of_the_pull_request(sut, agent_dir):
+    (agent_dir / "AGENTS.md").write_text("operator rules", encoding="utf-8")
+    assert sut.without_project_files(["/usr/bin/pi", "-p", "x"], agent_dir) == [
+        "/usr/bin/pi",
+        "--no-context-files",
+        "--no-approve",
+        "--append-system-prompt",
+        str(agent_dir / "AGENTS.md"),
+        "-p",
+        "x",
+    ]
+
+
+def test_another_command_in_the_sandbox_keeps_its_arguments(sut, agent_dir):
+    assert sut.without_project_files(["cat", "x"], agent_dir) == ["cat", "x"]
+
+
 def test_filtered_auth_drops_a_literal_credential(sut, tmp_path):
     path = tmp_path / "auth.json"
     path.write_text(
@@ -309,7 +326,7 @@ def test_main_prints_the_bwrap_argv(sut, tmp_path, sandbox_dirs, capsys):
     argv = shlex.split(capsys.readouterr().out)
     assert argv[0] == "bwrap"
     assert "bwrap" in argv
-    assert argv[-3:] == ["pi", "-p", "x"]
+    assert argv[-5:] == ["pi", "--no-context-files", "--no-approve", "-p", "x"]
     assert (out / "sessions").is_dir()
     assert (out / "pi-agent" / "auth.json").is_file()
 

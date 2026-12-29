@@ -28,6 +28,7 @@ GH_COMMAND_ENV = "REVIEW_BOT_GH"
 GH_READ_CONFIG_ENV = "REVIEW_BOT_GH_READ_CONFIG_DIR"
 LITERAL_CREDENTIAL_KEYS = ("key", "apiKey", "api_key", "token", "secret")
 AGENT_CONFIG_FILES = ("settings.json", "models.json", "models-store.json")
+PROMPT_FILES = ("AGENTS.md", "APPEND_SYSTEM.md")
 AGENT_LINKED = ("AGENTS.md", "APPEND_SYSTEM.md", "prompts", "skills", "extensions")
 SCOPE_PROPERTIES = (
     "MemoryHigh=16G",
@@ -134,6 +135,21 @@ def prepare_agent_dir(out: Path, home: Path) -> Path:
     auth = filtered_auth(source_agent / "auth.json")
     (agent / "auth.json").write_text(f"{json.dumps(auth, indent=2)}\n", encoding="utf-8")
     return agent
+
+
+def without_project_files(command: list[str], agent: Path) -> list[str]:
+    """Keep pi from taking the files of the pull request for its own instructions.
+
+    The session starts in the worktree, and pi loads ``AGENTS.md`` and ``CLAUDE.md`` from there even
+    for an untrusted project. The flag also drops the operator's files, so they are named again.
+    """
+    if Path(command[0]).name != "pi":
+        return command
+    flags = ["--no-context-files", "--no-approve"]
+    for name in PROMPT_FILES:
+        if (agent / name).is_file():
+            flags += ["--append-system-prompt", str(agent / name)]
+    return [command[0], *flags, *command[1:]]
 
 
 def sandbox_env(
@@ -290,14 +306,15 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "sessions").mkdir(exist_ok=True)
     gh_config = prepare_gh_config(args.out, gh_read) if gh_read is not None else None
+    agent = prepare_agent_dir(args.out, home)
     sandboxed = build_argv(
         home=home,
         out=args.out,
-        agent=prepare_agent_dir(args.out, home),
+        agent=agent,
         checkout=args.checkout,
         worktree=args.worktree,
         route=args.route,
-        command=command,
+        command=without_project_files(command, agent),
         gh_config=gh_config,
     )
     if args.print_argv:
