@@ -438,7 +438,13 @@ def test_rejects_a_one_liner_that_repeats_an_inline_comment(gate):
 
 @pytest.mark.parametrize(
     "marker",
-    ["Basis: review-checklist.md", "Verified by execution:", "Read only:", "<details>"],
+    [
+        "Basis: review-checklist.md",
+        "Verified by execution:",
+        "Read only:",
+        "First review:",
+        "<details>",
+    ],
 )
 def test_rejects_bookkeeping_in_the_draft(gate, marker):
     code, out = gate(draft=f"{marker}\n- `make test` at abc1234: exit 0\n")
@@ -1850,6 +1856,45 @@ def test_every_blocking_finding_needs_its_own_line(gate):
     report += "- `openQA.spec:30-32` lists the script\n"
     code, out = gate(draft=draft, report=report, inline=inline, event="REQUEST_CHANGES")
     assert code == 0, out["errors"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "`lib/OpenQA/Client.pm:12` reads client.conf",
+        "removed: `assert_script_run 'sudo zypper lr'`",
+        "the diff removes 3 test files check: `t/02-bar.t`",
+        "removed: status text `reviewDecision: APPROVED`",
+    ],
+)
+def test_the_first_review_list_makes_no_claim(gate, line):
+    code, out = gate(report=f"{SEEN}First review:\n- {line}\n")
+    assert code == 0, out["errors"]
+    code, out = gate(report=f"{SEEN}- {line}\n")
+    assert code == 1
+
+
+def test_a_credential_in_the_first_review_list_is_still_refused(gate):
+    code, out = gate(report=f"{SEEN}First review:\n- ghp_{'a' * 36}\n")
+    assert code == 1
+    assert any("credential-shaped" in e for e in out["errors"])
+
+
+def test_the_first_review_list_is_neither_posted_nor_evidence(gate):
+    listing = "First review:\n- `lib/Foo.pm:12` also deletes the job\n"
+    code, out = gate(
+        draft="non-blocking: rename it.\n",
+        report=f"{listing}{SEEN}- the caller passes undef\n",
+    )
+    assert code == 0, out["errors"]
+    assert "the caller passes undef" in out["body"]
+    assert "First review" not in out["body"]
+    assert "also deletes the job" not in out["body"]
+
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": BLOCKER}]
+    code, out = gate(report=SEEN + listing, inline=inline, event="REQUEST_CHANGES")
+    assert code == 1
+    assert any("1 blocking finding(s), 0 report" in e for e in out["errors"])
 
 
 def test_a_verified_command_backs_a_blocking_finding(gate):

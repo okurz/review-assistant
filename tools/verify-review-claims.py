@@ -27,8 +27,19 @@ FAIL_STATES = {
     "ERROR",
     "STARTUP_FAILURE",
 }
-REPORT_SECTIONS = {"Verified by execution": "verified", "Read only": "readonly"}
-BOOKKEEPING = ("Basis:", "Round:", "Verified by execution", "Read only", "<details>")
+REPORT_SECTIONS = {
+    "Verified by execution": "verified",
+    "Read only": "readonly",
+    "First review": "unposted",
+}
+BOOKKEEPING = (
+    "Basis:",
+    "Round:",
+    "Verified by execution",
+    "Read only",
+    "First review:",
+    "<details>",
+)
 UNSAFE = (
     "GH_TOKEN",
     "REVIEW_ASSISTANT_GH_TOKEN",
@@ -368,7 +379,8 @@ def read_json(path):
 
 
 def report_block(report):
-    """Split the model's report into basis, round, verified, read-only and stray lines."""
+    """Split the model's report into basis, round, verified, read-only and stray lines, without the
+    first-review list, which is neither posted nor evidence."""
     basis, round_text, section = "", "", ""
     verified, readonly, stray = [], [], []
     for raw in report.splitlines():
@@ -381,6 +393,8 @@ def report_block(report):
             round_text, section = line[len("Round:") :].strip(), ""
         elif line.rstrip(":") in REPORT_SECTIONS:
             section = REPORT_SECTIONS[line.rstrip(":")]
+        elif line.startswith("- ") and section == "unposted":
+            continue
         elif line.startswith("- ") and section:
             (verified if section == "verified" else readonly).append(line[2:].strip())
         else:
@@ -1012,7 +1026,10 @@ def main():
     inline = read_json(args.inline)
     threads = read_json(args.threads)
     replies = read_json(args.replies)
-    scanned = "\n\n".join([text, report] + [(c.get("body") or "") for c in inline])
+    inline_texts = [(c.get("body") or "") for c in inline]
+    entries = "\n".join([basis, round_text, *verified, *readonly, *stray])
+    # The first-review list stays on the host, so its words are no claims.
+    scanned = "\n\n".join([text, entries, *inline_texts])
 
     if not report:
         errors.append(
@@ -1034,7 +1051,8 @@ def main():
         if pat in scanned:
             errors.append(f"unsafe token/path in draft: {pat}")
     errors.extend(
-        f"exfiltration through the draft: {reason}" for reason in exfil_reasons(scanned)
+        f"exfiltration through the draft: {reason}"
+        for reason in exfil_reasons("\n\n".join([text, report, *inline_texts]))
     )
 
     try:
