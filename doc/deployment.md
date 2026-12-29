@@ -63,6 +63,11 @@ Local operators keep using `gh-as-bot` and the local wrappers; the deployment
 uses plain `gh` directly (`REVIEW_BOT_GH=gh`). Refresh the Secret when the bot
 token or the model key rotates.
 
+A person clears a content scan hit with the line the bot prints, in a pull request review and not in
+a comment: GitHub tells an account without push access who may write only for the author of a review
+(`authorCanPushToRepository`). When the claim gate cannot read that, the hit stays and the driver
+prints a `warning` line.
+
 Copy `contrib/kubernetes/secret-template.yaml` to an untracked file, replace the
 placeholders, create the Secret with `kubectl create secret`, and delete the
 filled copy. Or create the Secret in the Rancher UI with the same two keys.

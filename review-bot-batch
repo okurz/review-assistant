@@ -29,7 +29,9 @@ the head's workflow runs before starting a session, so pending CI costs no sessi
 ``HELD_RETRY_S`` (1800 s); after ``DEFER_PARK_AFTER`` held-run deferrals the PR is parked in the
 skip ledger, because a CI that never ran will not run by waiting. A review that resolves to
 ``APPROVE`` may release the held run of a first-time contributor in an allowlisted repository
-(``APPROVAL_REPOS``) and re-read the CI after.
+(``APPROVAL_REPOS``) and re-read the CI after. An abstain the bot posted because of a content
+scan hit covers its head until the head, the uncleared hits or a clearing review change: the claim
+gate is asked before a session is spent, and only a new review request runs one in between.
 The runner defaults to ``pi --no-mcp -p "/review-as-bot <url> --post"``; ``--runner opencode`` uses
 ``opencode run --command review-as-bot`` instead. The nested runner gets an allowlisted environment
 instead of the caller's. GitHub calls use ``gh-as-bot`` locally; setting ``REVIEW_BOT_GH=gh`` makes
@@ -2044,6 +2046,50 @@ def revalidate(cand: Candidate, handover: Handover) -> tuple[bool, str]:
     return True, (json.loads(res.stdout or "{}").get("body") or "")
 
 
+def abstain_holds(facts: PrFacts, login: str, skip: str) -> bool:
+    """Return whether the bot's abstain on this head still stands, so no session runs.
+
+    A review request gets one session: the skip it leaves is newer than the PR's last update until
+    somebody asks again. An unreadable PR is held for this cycle.
+    """
+    state = facts.state
+    if (state.latest_state, state.latest_commit) != ("COMMENTED", facts.head):
+        return False
+    head, stamp = skip_record(skip)
+    served = head == facts.head and stamp >= facts.updated_at
+    if review_requested(facts, login) and not served:
+        return False
+    label = f"{facts.repo}#{facts.number}"
+    res = run(
+        [
+            sys.executable,
+            str(GATE_TOOL),
+            "--repo",
+            facts.repo,
+            "--pr",
+            str(facts.number),
+            "--bot",
+            login,
+            "--event",
+            "COMMENT",
+            "--draft",
+            "",
+            "--scan-injection",
+            "--scan-only",
+        ]
+    )
+    if res.returncode != 0:
+        detail = " ".join((res.stderr or res.stdout).split())[:300]
+        print(f"held  {label}  content scan failed: {detail}", file=sys.stderr)
+        return True
+    scan = json.loads(res.stdout)
+    for warning in scan["warnings"]:
+        print(f"warning  {label}  {warning}", file=sys.stderr)
+    if scan["abstained"]:
+        print(f"held  {label}  scan hits not cleared", file=sys.stderr)
+    return scan["abstained"]
+
+
 def reply_args(cand: Candidate, reply: dict[str, Any]) -> list[str]:
     """Return the API call that answers one open thread, or edits the bot's own comment in it.
 
@@ -2957,6 +3003,18 @@ def run_cycle(args: argparse.Namespace) -> int:
         recheck=args.recheck,
         shard=args.shard,
     )
+    if not args.recheck:
+        held = {
+            (facts.repo, facts.number)
+            for facts in found
+            if (facts.repo, facts.number) in owed
+            and abstain_holds(
+                facts, login, skips.get(skip_key(facts.repo, facts.number), "")
+            )
+        }
+        candidates = [
+            cand for cand in candidates if (cand.repo, cand.number) not in held
+        ]
     print(
         f"census: {len(found)} open PRs, {len(owed)} owed, {len(candidates)} eligible",
         file=sys.stderr,

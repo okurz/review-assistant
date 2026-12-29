@@ -1895,6 +1895,80 @@ def review_one(sut, mocker, tmp_path, facts, *, extra=()):
     return run_review
 
 
+def abstained_facts(sut, **fields):
+    """Return a PR whose approval on an older head is followed by an abstain on the current one."""
+    return make_facts(
+        sut,
+        reviews=[
+            ("APPROVED", "old", "2026-11-14T00:00:00Z"),
+            ("COMMENTED", "h1", "2026-11-15T01:00:00Z"),
+        ],
+        **fields,
+    )
+
+
+def answer_scan(sut, mocker, *, abstained, warnings=(), returncode=0):
+    """Answer the scan-only gate call and return its mock."""
+    answer = json.dumps({"abstained": abstained, "warnings": list(warnings)})
+    return mocker.patch.object(
+        sut,
+        "run",
+        return_value=MagicMock(returncode=returncode, stdout=answer, stderr="HTTP 502"),
+    )
+
+
+@pytest.mark.parametrize("human", ["", "2026-11-16T00:00:00Z"])
+def test_a_standing_abstain_costs_no_further_session(
+    sut, mocker, tmp_path, cache, capsys, human
+):
+    write_ledger(sut, cache, [])
+    scan = answer_scan(sut, mocker, abstained=True, warnings=["HTTP 403"])
+    facts = abstained_facts(sut, human=human)
+    assert review_one(sut, mocker, tmp_path, facts).call_count == 0
+    assert "--scan-only" in scan.call_args.args[0]
+    err = capsys.readouterr().err
+    assert "warning  os-autoinst/openQA#1  HTTP 403" in err
+    assert "held  os-autoinst/openQA#1" in err
+
+
+def test_a_failed_scan_holds_the_pr_for_this_cycle(sut, mocker, capsys):
+    answer_scan(sut, mocker, abstained=False, returncode=2)
+    assert sut.abstain_holds(abstained_facts(sut), "bot", "") is True
+    assert "content scan failed: HTTP 502" in capsys.readouterr().err
+
+
+def test_a_cleared_or_changed_hit_is_reviewed_again(sut, mocker, tmp_path, cache):
+    write_ledger(sut, cache, [])
+    answer_scan(sut, mocker, abstained=False)
+    assert review_one(sut, mocker, tmp_path, abstained_facts(sut)).call_count == 1
+
+
+def test_recheck_ignores_a_standing_abstain(sut, mocker, tmp_path, cache):
+    write_ledger(sut, cache, [])
+    answer_scan(sut, mocker, abstained=True)
+    review = review_one(
+        sut, mocker, tmp_path, abstained_facts(sut), extra=["--recheck"]
+    )
+    assert review.call_count == 1
+
+
+def test_a_new_head_is_reviewed_without_a_scan(sut, mocker):
+    scan = answer_scan(sut, mocker, abstained=True)
+    facts = make_facts(
+        sut, head="h2", reviews=[("COMMENTED", "h1", "2026-11-15T01:00:00Z")]
+    )
+    assert sut.abstain_holds(facts, "bot", "") is False
+    assert scan.call_count == 0
+
+
+def test_a_review_request_gets_one_session_past_an_abstain(sut, mocker):
+    answer_scan(sut, mocker, abstained=True)
+    facts = abstained_facts(sut, requested=("bot",), updated="2026-11-16T00:00:00Z")
+    assert sut.abstain_holds(facts, "bot", "") is False
+    assert sut.abstain_holds(facts, "bot", "h1@2026-11-15T00:00:00Z") is False
+    assert sut.abstain_holds(facts, "bot", "h1@2026-11-16T00:10:00Z") is True
+
+
 def test_review_counts_reads_the_window_from_the_ledger(sut, tmp_path):
     path = tmp_path / sut.WAITS_FILE
     path.write_text(

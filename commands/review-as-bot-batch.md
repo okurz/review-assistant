@@ -36,5 +36,7 @@ finds nothing new prints `--- REVIEW SKIPPED` and posts nothing: the driver coun
 prints `skip` for the PR and records its head in `~/.cache/review-bot/skipped.json` so the next
 cycle does not ask again. A PR whose requested reviewers include the bot is owed a review even when
 its head was skipped or already reviewed: the driver passes `--requested` so the session posts its
-independent verdict despite human change requests. Never post reviews yourself. If the driver exits
+independent verdict despite human change requests. A PR whose head already carries an abstain for the
+same uncleared scan hits is printed as `held` and gets no session until the head, the hits or a
+clearing review change, or the bot is asked for a review again. Never post reviews yourself. If the driver exits
 non-zero, report its summary and failing log paths; do not retry those PRs.
