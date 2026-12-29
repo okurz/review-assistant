@@ -11,7 +11,8 @@ per PR to ``<cache>/waits.csv``. Drafts without a review request from the bot, b
 heads the bot already covered are dropped; a draft someone asked the bot to review is eligible,
 because the request is the opt-in and GitHub clears it when the bot submits its review. A review
 request from the bot also overrides the skip ledger for that head and yields a C5 obligation when
-no C1-C4 class applies, so the request always produces a session.
+no C1-C4 class applies, so the request always produces a session. A skip recorded after the PR was
+last updated is the answer to the request, so it holds until something changes.
 ``--only-blocked`` narrows the batch to the PRs the bot still blocks. One review
 session runs serially in the matching local checkout; a PR the bot still blocks on this head is told
 so with ``--block-live``: it approves a point that is resolved or withdrawn and comments only on one
@@ -1262,14 +1263,18 @@ def skip_key(repo: str, number: int) -> str:
     return f"{repo}#{number}"
 
 
+# Marks a skip of a session that knew of the review request; any other skip does not answer one.
+REQUEST_MARK = "@requested"
+
+
 def skip_record(value: str) -> tuple[str, str]:
     """Return the head and the recording stamp of one skip ledger value.
 
     A value without a stamp predates the stamp, so there is no moment to compare human activity with:
     such a record parks nothing, and the head is owed again if anything about it changed.
     """
-    head, _, stamp = value.partition("@")
-    return head, stamp
+    head, _, rest = value.partition("@")
+    return head, rest.removesuffix(REQUEST_MARK)
 
 
 def skip_holds(facts: PrFacts, value: str) -> bool:
@@ -1387,10 +1392,17 @@ def deferral_active(
 
 
 def record_skip(
-    path: Path, cand: Candidate, state: PrState, skips: dict[str, str]
+    path: Path,
+    cand: Candidate,
+    state: PrState,
+    skips: dict[str, str],
+    *,
+    requested: bool = False,
 ) -> None:
     """Remember that this head needs no review; a new head or a human's answer makes it eligible again."""
-    skips[skip_key(cand.repo, cand.number)] = f"{state.head}@{stamp_now()}"
+    skips[skip_key(cand.repo, cand.number)] = (
+        f"{state.head}@{stamp_now()}{REQUEST_MARK if requested else ''}"
+    )
     save_skips(path, skips)
 
 
@@ -1554,7 +1566,7 @@ def owed_work(
 ) -> tuple[list[Candidate], dict[tuple[str, int], tuple[str, str]]]:
     """Return the PRs that owe the bot work and, per PR, the urgency class and the owed-since stamp.
 
-    A request from the bot login makes a draft eligible, overrides the skip ledger for the head and
+    A request from the bot login makes a draft eligible, overrides an older skip of the head and
     keeps the PR owed as C5 when no C1-C4 class applies. A request this cycle cannot act on (head
     deferred, quota) stays pending: it belongs to the requester, and clearing it would hide their
     intent. Nothing in this cycle removes a request; GitHub clears it when the bot submits its
@@ -1576,7 +1588,12 @@ def owed_work(
         if only_blocked and not state.has_bot_block:
             continue
         skip = skips.get(skip_key(facts.repo, facts.number), "")
-        if not recheck and not requested and skip and skip_holds(facts, skip):
+        if (
+            not recheck
+            and (not requested or request_served(facts, skip))
+            and skip
+            and skip_holds(facts, skip)
+        ):
             continue
         held = (deferrals or {}).get(skip_key(facts.repo, facts.number))
         if not recheck and deferral_active(
@@ -2046,6 +2063,13 @@ def revalidate(cand: Candidate, handover: Handover) -> tuple[bool, str]:
     return True, (json.loads(res.stdout or "{}").get("body") or "")
 
 
+def request_served(facts: PrFacts, skip: str) -> bool:
+    """Return whether a session that knew of the request skipped this head since the last update."""
+    head, stamp = skip_record(skip)
+    answered = skip.endswith(REQUEST_MARK)
+    return answered and head == facts.head and stamp >= facts.updated_at
+
+
 def abstain_holds(facts: PrFacts, login: str, skip: str) -> bool:
     """Return whether the bot's abstain on this head still stands, so no session runs.
 
@@ -2055,9 +2079,7 @@ def abstain_holds(facts: PrFacts, login: str, skip: str) -> bool:
     state = facts.state
     if (state.latest_state, state.latest_commit) != ("COMMENTED", facts.head):
         return False
-    head, stamp = skip_record(skip)
-    served = head == facts.head and stamp >= facts.updated_at
-    if review_requested(facts, login) and not served:
+    if review_requested(facts, login) and not request_served(facts, skip):
         return False
     label = f"{facts.repo}#{facts.number}"
     res = run(
@@ -2329,7 +2351,7 @@ def may_approve_run(
     """Tell whether the bot may release the held CI run of this PR.
 
     Only an outside first-time or returning contributor in an allowlisted repository qualifies, and only
-    after a review that found nothing to change (``APPROVE``). The static review is the gate, so a finding
+    after a review that found nothing blocking (``APPROVE``). The static review is the gate, so a finding
     that makes the verdict ``REQUEST_CHANGES`` or a ``COMMENT`` never releases a run.
     """
     return (
@@ -2711,6 +2733,7 @@ def track_outcome(
     cache: Path,
     skips: dict[str, str],
     deferrals: dict[str, dict[str, Any]],
+    requested: bool = False,
 ) -> tuple[bool, bool]:
     """Record what one session decided and return whether it deferred and whether it was parked.
 
@@ -2718,7 +2741,7 @@ def track_outcome(
     ``DEFER_PARK_AFTER`` attempts have proved that waiting is futile, so no cooldown brings it back.
     """
     if outcome.withheld:
-        record_skip(cache / SKIP_LEDGER, cand, state, skips)
+        record_skip(cache / SKIP_LEDGER, cand, state, skips, requested=requested)
         return False, False
     runs = head_runs(cand.repo, state.head) if outcome.skipped else []
     pending = outcome.skipped and (outcome.deferred or checks_pending(runs))
@@ -2728,7 +2751,7 @@ def track_outcome(
     deferred = pending and 1 + count < DEFER_PARK_AFTER
     parked = pending and not deferred
     if (outcome.skipped and not pending) or parked:
-        record_skip(cache / SKIP_LEDGER, cand, state, skips)
+        record_skip(cache / SKIP_LEDGER, cand, state, skips, requested=requested)
     if deferred:
         record_deferral(
             cache / DEFER_LEDGER,
@@ -2791,6 +2814,7 @@ def review_candidate(
     requested: bool = False,
 ) -> bool:
     """Review one candidate and return whether its head now needs no further review."""
+    requested = requested or (facts is not None and review_requested(facts, login))
     label = f"{owed[0]} {format_wait(wait_seconds(owed[1]))}"
     deferred_row = (deferrals or {}).get(skip_key(cand.repo, cand.number))
     if deferred_row and deferred_row.get("head") == state.head:
@@ -2821,8 +2845,7 @@ def review_candidate(
             model=args.model,
             auto=args.auto,
             block_live=state.block_live,
-            requested=requested
-            or (facts is not None and review_requested(facts, login)),
+            requested=requested,
             extra_args=args.runner_args,
             log_dir=log_dir,
             timeout=args.timeout,
@@ -2838,6 +2861,7 @@ def review_candidate(
         cache=cache,
         skips=skips,
         deferrals=deferrals if deferrals is not None else {},
+        requested=requested,
     )
     ok, reason = settle(
         cand, outcome, args=args, log_dir=log_dir, login=login, before=state

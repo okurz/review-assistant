@@ -1074,6 +1074,14 @@ def test_a_blocked_head_still_gets_a_new_finding_beside_the_same_hits(gate):
     assert code == 1
 
 
+def test_an_abstained_head_still_gets_a_new_inline_point(gate):
+    _, out = gate(scan=True, view=hit_view())
+    view = hit_view(reviews=[abstain(out["body"])])
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": "non-blocking: a typo."}]
+    code, out = gate(scan=True, inline=inline, view=view)
+    assert code == 0, out["errors"]
+
+
 def test_scan_only_reports_a_standing_abstain(gate, monkeypatch):
     _, out = gate(scan=True, view=hit_view())
     parse = gate.module.argparse.ArgumentParser.parse_args
@@ -1657,3 +1665,84 @@ def test_an_open_point_stays_listed_without_an_approval_on_the_head(gate):
 
     assert code == 0, out["errors"]
     assert "blocking:" in out["body"]
+
+
+def own_review(state, commit=HEAD):
+    return {
+        "author": {"login": BOT},
+        "state": state,
+        "commit": {"oid": commit},
+        "submittedAt": "2026-12-01T00:00:00Z",
+    }
+
+
+MINOR_POINT = "non-blocking: the helper has no caller."
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
+def test_a_comment_cannot_replace_the_verdict_of_an_older_head(gate, state):
+    view = pr_view(reviews=[own_review(state, "old"), own_review("COMMENTED")])
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": MINOR_POINT}]
+
+    code, out = gate(inline=inline, view=view)
+    assert code == 1
+    assert any("on an older head is live" in error for error in out["errors"])
+
+    for event in ("APPROVE", "REQUEST_CHANGES"):
+        code, out = gate(event=event, inline=inline, view=view)
+        assert code == 0, out["errors"]
+
+
+def test_a_scan_hit_still_gets_its_comment_past_an_older_verdict(gate):
+    view = hit_view(reviews=[own_review("CHANGES_REQUESTED", "old")])
+    code, out = gate(scan=True, view=view)
+    assert code == 0, out["errors"]
+
+
+def test_a_comment_carries_minor_points_when_the_bot_has_no_verdict(gate):
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": MINOR_POINT}]
+    code, out = gate(inline=inline, view=pr_view(reviews=[]))
+    assert code == 0, out["errors"]
+
+
+def test_lists_minor_points_apart_from_the_blocking_ones(gate):
+    threads = [
+        comment(7, "The fetch_data point.", path="t/01-foo.t", line=3),
+        comment(8, f"**{MINOR_POINT}**", path="t/01-foo.t", line=9),
+    ]
+
+    code, out = gate(event="REQUEST_CHANGES", threads=threads)
+
+    assert code == 0, out["errors"]
+    link = "https://github.com/owner/repo/pull/1#discussion_r"
+    assert out["open_points"] == (
+        f"blocking:\n- [`t/01-foo.t:3`]({link}7) — no answer since 2026-11-27\n\n"
+        f"non-blocking:\n- [`t/01-foo.t:9`]({link}8) — no answer since 2026-11-27"
+    )
+
+
+def test_a_declined_minor_point_stays_closed_after_the_bot_answered(gate):
+    threads = [
+        comment(8, MINOR_POINT, path="t/01-foo.t", line=9),
+        comment(9, "By design.", "okurz", "2026-11-28T10:00:00Z", reply_to=8),
+        comment(10, "Agreed.", BOT, "2026-11-29T10:00:00Z", reply_to=8),
+    ]
+
+    code, out = gate(event="APPROVE", threads=threads)
+
+    assert code == 0, out["errors"]
+    assert out["body"] == ""
+
+
+def test_an_approval_lists_only_the_minor_points(gate):
+    threads = [
+        comment(7, "The fetch_data point.", path="t/01-foo.t", line=3),
+        comment(8, MINOR_POINT, path="t/01-foo.t", line=9),
+    ]
+    view = pr_view(reviews=[own_review("CHANGES_REQUESTED", "old")])
+
+    code, out = gate(event="APPROVE", threads=threads, view=view)
+
+    assert code == 0, out["errors"]
+    assert out["open_points"].startswith("non-blocking:\n- [`t/01-foo.t:9`]")
+    assert "t/01-foo.t:3" not in out["body"]

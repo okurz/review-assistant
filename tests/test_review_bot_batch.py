@@ -326,6 +326,14 @@ def test_obligation_c1_when_the_bot_only_commented_on_an_older_head(sut):
     assert sut.obligation(facts, cutoff=CUTOFF) == ("C1", "2026-11-15T00:00:00Z")
 
 
+def test_a_comment_on_the_head_finishes_it_until_somebody_answers(sut):
+    reviews = [("COMMENTED", "h1", "2026-11-16T00:00:00Z")]
+    facts = make_facts(sut, reviews=reviews)
+    assert sut.owed_work([facts], "bot", skips={}, cutoff=CUTOFF) == ([], {})
+    facts = make_facts(sut, reviews=reviews, human="2026-11-17T00:00:00Z")
+    assert sut.obligation(facts, cutoff=CUTOFF) == ("C2", "2026-11-16T00:00:00Z")
+
+
 def test_obligation_c2_when_a_human_comment_follows_the_verdict_on_the_head(sut):
     facts = make_facts(
         sut,
@@ -706,11 +714,28 @@ def test_a_request_from_the_bot_reopens_a_skipped_head(sut):
     recent = (datetime.now(UTC) - timedelta(days=2)).isoformat().replace("+00:00", "Z")
     parked = {"os-autoinst/openQA#1": f"h1@{recent}"}
     requested = make_facts(
-        sut, number=1, head="h1", human=recent, requested=("os-autoinst-review",)
+        sut,
+        number=1,
+        head="h1",
+        human=recent,
+        updated=sut.stamp_now(),
+        requested=("os-autoinst-review",),
     )
     unrequested = make_facts(sut, number=1, head="h1", human=recent)
     assert owed_from(sut, [requested], skips=parked)[0] == [1]
     assert owed_from(sut, [unrequested], skips=parked)[0] == []
+
+
+def test_a_request_a_session_already_skipped_waits_for_an_update(sut):
+    asked = (datetime.now(UTC) - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    for updated, mark, expected in (
+        (asked, "@requested", []),
+        (sut.stamp_now(), "@requested", [1]),
+        (asked, "", [1]),
+    ):
+        parked = {"os-autoinst/openQA#1": f"h1@{asked}{mark}"}
+        facts = make_facts(sut, requested=("os-autoinst-review",), updated=updated)
+        assert owed_from(sut, [facts], skips=parked)[0] == expected
 
 
 def test_a_human_answer_after_the_skip_owes_a_review_again(sut):
@@ -1078,6 +1103,26 @@ def test_record_skip_keys_the_head_by_repo_and_number(sut, tmp_path):
     head, stamp = sut.skip_record(sut.load_skips(cache)["o/r#7"])
     assert head == "abc"
     assert len(stamp) == len("2026-12-04T20:00:00Z")
+
+
+@pytest.mark.parametrize("requested", [True, False])
+def test_track_outcome_marks_the_skip_of_a_requested_session(
+    sut, tmp_path, mocker, requested
+):
+    done = {"name": "ci", "status": "completed", "conclusion": "success"}
+    mocker.patch.object(sut, "head_runs", return_value=[done])
+    skips: dict[str, str] = {}
+    sut.track_outcome(
+        make_candidate(sut, number=7, repo="o/r"),
+        make_state(sut, head="abc"),
+        make_outcome(sut, ok=True, skipped=True),
+        cache=tmp_path,
+        skips=skips,
+        deferrals={},
+        requested=requested,
+    )
+    assert skips["o/r#7"].endswith("@requested") is requested
+    assert len(sut.skip_record(skips["o/r#7"])[1]) == len("2026-12-04T20:00:00Z")
 
 
 def test_post_and_confirm_refuses_a_second_review_on_the_same_head(
@@ -1966,7 +2011,7 @@ def test_a_review_request_gets_one_session_past_an_abstain(sut, mocker):
     facts = abstained_facts(sut, requested=("bot",), updated="2026-11-16T00:00:00Z")
     assert sut.abstain_holds(facts, "bot", "") is False
     assert sut.abstain_holds(facts, "bot", "h1@2026-11-15T00:00:00Z") is False
-    assert sut.abstain_holds(facts, "bot", "h1@2026-11-16T00:10:00Z") is True
+    assert sut.abstain_holds(facts, "bot", "h1@2026-11-16T00:10:00Z@requested") is True
 
 
 def test_review_counts_reads_the_window_from_the_ledger(sut, tmp_path):
