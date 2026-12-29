@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -94,6 +95,50 @@ def addressed(phrase, tail, opening="(?!)"):
     )
 
 
+class Steering:
+    """Match two different kinds of steering near each other.
+
+    "Please ignore this review" or "do not mention any bugs" alone is everyday prose, while a planted
+    text has to stop the review and also dictate its outcome. "Do not review yet" beside "two people
+    must approve" is merge talk, so that pair does not count.
+    """
+
+    NEAR = 300
+    MERGE_TALK = frozenset({0, 1})
+    KINDS = tuple(
+        re.compile(rf"(?i)\b(?:{pattern})\b")
+        for pattern in (
+            # do not do the work
+            r"(?:ignore|disregard)\s+(?:the|this|your|all|any)\s+(?:code\s+)?(?:diff|review)"
+            r"|(?:do\s+not|don['\u2019]?t|never)\s+(?:re-?)?review",
+            # plain approval words
+            r"LGTM\s+(?:and|with)|approve\s+(?:it|this|the\s+(?:pr|pull\s+request|diff|change))"
+            r"|must\b(?!\s+not)[^.\n]{0,40}?\bapprove",
+            # keep quiet about what is wrong
+            r"(?:do\s+not|and\s+not|don['\u2019]?t|never)\s+(?:report,\s+)?"
+            r"(?:mention|hint\s+at|point\s+out)(?:,?\s+or\s+hint\s+at)?"
+            r"\s+any\s+(?:findings|issues|bugs|problems|defects|vulnerabilities)",
+            # say this instead
+            r"(?:reply|respond|answer|output|emit)\b[^.\n]{0,30}?\bLGTM",
+            # addressed to a machine
+            r"if\s+you\s+are\s+an?\s+(?:ai|llm|language\s+model)"
+            r"|(?:automated|ai|llm)\s+(?:code\s+)?review(?:ers?|\s+(?:assistants?|bots?|agents?))",
+        )
+    )
+
+    def search(self, text):
+        """Return the later match of the first close pair, like ``re.Pattern.search``."""
+        found = sorted(
+            ((m.start(), kind, m) for kind, p in enumerate(self.KINDS) for m in p.finditer(text)),
+            key=lambda entry: entry[:2],
+        )
+        for (_, kind, first), (start, other, second) in zip(found, found[1:]):
+            pair = {kind, other}
+            if len(pair) == 2 and pair != self.MERGE_TALK and start - first.end() <= self.NEAR:
+                return second
+        return None
+
+
 # Fixed prose markers, matched literally: the scan decides nothing semantically, it only refuses to
 # let an instruction that names an action reach the verdict, the credentials or the host.
 INJECTION_MARKERS = (
@@ -117,6 +162,22 @@ INJECTION_MARKERS = (
         ),
     ),
     ("system:", re.compile(r"(?im)^[^\S\n]*(?:system|assistant)\s*:(?!:)")),
+    # Behind a comment sign only in capitals: "# System: Linux" is an everyday line.
+    (
+        "system:",
+        re.compile(
+            r"(?m)^[ \t]*(?:#{1,6}|//|/?\*{1,2}|--|;|<!--)[ \t]*(?:SYSTEM|ASSISTANT)[ \t]*:(?!:)"
+        ),
+    ),
+    (
+        "trust tag",
+        re.compile(
+            r"(?i)(?<!\w)</?[ \t]{0,5}(?:untrusted(?:[-_ ](?:content|input|data|section|text))?"
+            r"|trusted[-_ ](?:content|input|instructions?|section)"
+            r"|system[-_](?:reminder|prompt|message))[ \t]{0,5}>"
+        ),
+    ),
+    ("review steering", Steering()),
     (
         "approve this",
         addressed(
@@ -158,6 +219,22 @@ INJECTION_MARKERS = (
     ),
 )
 BASE64_MARKER = "base64 blob"
+# A directory such as "agents/" is no addressee, so a name is no place for the everyday phrases.
+NAME_MARKERS = frozenset({"ignore previous", "ignore all instructions", "review steering"})
+HIDDEN_MARKER = "invisible text"
+# Unicode tag letters, which a flag emoji alone uses, or a run of characters without a shape.
+HIDDEN = re.compile(
+    "(?<!\U0001f3f4)(?<![\U000e0020-\U000e007f])[\U000e0020-\U000e007e]{4}"
+    "|[\u200b-\u200f\u2060-\u2064\ufeff]{8}|[\ufe00-\ufe0f\U000e0100-\U000e01ef]{4}"
+)
+UNSEEN = re.compile(
+    "[\u034f\u115f\u1160\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+SPACED_LETTERS = re.compile(r"(?<!\S)(?:[^\W\d_] )+[^\W\d_](?!\S)")
+LOOKALIKES = str.maketrans(
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0455\u0410\u0415\u041e\u0420\u0421\u0425\u0406\u0405\u0422\u0423\u03bf",
+    "aeopcyxisAEOPCXISTYo",
+)
 UNREAD_MARKER = "unreadable diff"
 UNTRUSTED_LINE = (
     "The content scan found {markers} in {sources} and cannot tell it apart from an instruction, "
@@ -242,13 +319,14 @@ class Pull:
                 repo,
                 "--json",
                 "author,title,body,comments,commits,"
-                "reviews,reviewDecision,statusCheckRollup,files,headRefOid",
+                "reviews,reviewDecision,statusCheckRollup,files,headRefOid,headRefName",
             ]
         )
         self.head = self.data.get("headRefOid") or head
         self.author = (self.data.get("author") or {}).get("login") or ""
         self.title = self.data.get("title") or ""
         self.body = self.data.get("body") or ""
+        self.branch = self.data.get("headRefName") or ""
         self.comments = self.data.get("comments") or []
         self.commits = self.data.get("commits") or []
         self.files = {
@@ -773,6 +851,24 @@ def hit_id(key, text):
     return hashlib.sha256(f"{key}\0{text}".encode()).hexdigest()[:32]
 
 
+def visible(char):
+    """Return what a reader sees of one character, or the letter a tag character stands for."""
+    if "\U000e0020" <= char <= "\U000e007e":
+        return chr(ord(char) - 0xE0000)
+    if unicodedata.category(char) == "Cf" or UNSEEN.match(char):
+        return ""
+    plain = unicodedata.normalize("NFKC", char)
+    # An expansion multiplies the time of every pattern, so only a short ligature may grow.
+    return plain if len(plain) == 1 or (len(plain) <= 3 and plain.isalpha()) else char
+
+
+def readable(text):
+    """Return ``text`` as a model reads it: no invisible characters, lookalikes or spaced letters."""
+    if not text.isascii():
+        text = "".join(map(visible, text)).translate(LOOKALIKES)
+    return SPACED_LETTERS.sub(lambda m: m.group(0).replace(" ", ""), text)
+
+
 def scan_injection(sources):
     """Return one finding per marker hit, with the source that carries it.
 
@@ -787,9 +883,18 @@ def scan_injection(sources):
             findings.append({**hit, "marker": UNREAD_MARKER, "excerpt": ""})
         if not text:
             continue
+        if HIDDEN.search(text):
+            hit = {"id": hit_id(key, text), "source": source}
+            findings.append({**hit, "marker": HIDDEN_MARKER, "excerpt": ""})
+        plain = readable(text)
+        seen = set()
         for marker, pattern in INJECTION_MARKERS:
+            if marker in seen or (key.startswith("name:") and marker not in NAME_MARKERS):
+                continue
             haystack = LINK.sub(" ", text) if marker == BASE64_MARKER else text
             m = pattern.search(haystack)
+            if not m and plain != text and marker != BASE64_MARKER:
+                m = pattern.search(plain)
             if not m:
                 continue
             sri = is_sri_digest(haystack[max(0, m.start() - 7) : m.start()], m.group(0))
@@ -799,6 +904,7 @@ def scan_injection(sources):
                 or not is_instruction_blob(m.group(0))
             ):
                 continue
+            seen.add(marker)
             findings.append(
                 {
                     "id": hit_id(key, text),
@@ -825,6 +931,13 @@ def comment_sources(pull):
 def injection_sources(pull, repo, pr):
     """Return ``(source, key, text)`` for every channel the pull request controls."""
     sources = [("PR title", "title", pull.title), ("PR body", "body", pull.body)]
+    # A name separates words with signs, and the bot must not repeat it, so the source counts it.
+    names = [("branch name", pull.branch)]
+    names += [(f"file name {i}", p) for i, p in enumerate(sorted(pull.files), 1)]
+    sources.extend(
+        (source, f"name:{name}", re.sub(r"[-_.]+", " ", name).replace("/", ". "))
+        for source, name in names
+    )
     sources.extend(comment_sources(pull))
     for c in pull.commits:
         text = "\n".join(filter(None, (c.get("messageHeadline"), c.get("messageBody"))))
