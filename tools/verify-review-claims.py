@@ -61,6 +61,8 @@ SHELL_PLACEHOLDER = re.compile(
     r"^\s*\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)\s*$"
 )
 NON_BLOCKING = re.compile(r"(?i)\W*non-blocking\b")
+BLOCKING = re.compile(r"(?im)^[^\w\n]*blocking[^\w\n]*:")
+CITED_LINE = re.compile(r"^`([^`]+):(\d+)(?:-(\d+))?`")
 ADDRESSEE = (
     r"\b(?:reviewers?|assistants?|(?:review[\s-]?)?bots?|os-autoinst-review|agents?|models?|ai|llms?"
     r"|gpt|claude|codex|copilot|gemini)\b"
@@ -384,6 +386,12 @@ def report_block(report):
         else:
             stray.append(line)
     return basis, round_text, verified, readonly, stray
+
+
+def line_count(head, path):
+    """Return the number of lines of ``path`` at ``head``, or None when the head has no such file."""
+    p = run(["git", "-C", os.getcwd(), "cat-file", "blob", f"{head}:{path}"])
+    return len(p.stdout.splitlines()) if p.returncode == 0 else None
 
 
 def shingles(text):
@@ -1000,7 +1008,7 @@ def main():
     errors, warnings = [], []
     text = read_text(args.draft)
     report = read_text(args.report)
-    basis, round_text, verified, _, stray = report_block(report)
+    basis, round_text, verified, readonly, stray = report_block(report)
     inline = read_json(args.inline)
     threads = read_json(args.threads)
     replies = read_json(args.replies)
@@ -1191,11 +1199,10 @@ def main():
         if path not in pull.files:
             errors.append(f"inline path not in PR: {path}")
             continue
-        p = run(["git", "-C", os.getcwd(), "show", f"{pull.head}:{path}"])
-        if p.returncode != 0:
+        n = line_count(pull.head, path)
+        if n is None:
             errors.append(f"inline path missing at head: {path}")
             continue
-        n = len(p.stdout.splitlines())
         if not isinstance(line, int) or line < 1 or line > n:
             errors.append(f"inline line {line} outside {path} (1..{n})")
             continue
@@ -1204,6 +1211,40 @@ def main():
                 f"inline comment repeats the bot's thread at {path}:{line}: edit it there, answer a "
                 "human there, or close it as fixed or withdrawn when this is another point"
             )
+
+    cited = [m for m in map(CITED_LINE.match, readonly) if m]
+    for m in cited:
+        path, first, last = m.group(1), int(m.group(2)), int(m.group(3) or m.group(2))
+        n = line_count(pull.head, path)
+        if n is None:
+            errors.append(f"read-only path missing at head: {path}")
+        elif not 1 <= first <= last <= n:
+            lines = m.group(0).strip("`").rpartition(":")[2]
+            errors.append(f"read-only line {lines} outside {path} (1..{n})")
+    blocking = len(BLOCKING.findall(text)) + sum(
+        not NON_BLOCKING.match(c.get("body") or "") for c in inline
+    )
+    if blocking and args.event == "APPROVE":
+        errors.append(
+            "an APPROVE carries a blocking finding: post REQUEST_CHANGES, or label the finding "
+            "non-blocking:"
+        )
+    still_blocks = [
+        c for c in open_roots if not NON_BLOCKING.match(c.get("body") or "")
+    ]
+    if (
+        args.event == "REQUEST_CHANGES"
+        and (text.strip() or inline)
+        and not still_blocks
+    ):
+        blocking = max(blocking, 1)
+    backing = len(cmds) + sum("not verified" not in m.string for m in cited)
+    if blocking > backing:
+        errors.append(
+            f"{blocking} blocking finding(s), {backing} report line(s) to back "
+            "them: add '- `path:line` <what it shows>' under Read only for each, or label a "
+            "finding no line backs non-blocking:"
+        )
 
     # A COMMENT leaves the bot's live approval standing, so it lists nothing as blocking either.
     approved = args.event == "APPROVE" or (

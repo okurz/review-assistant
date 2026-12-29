@@ -670,9 +670,13 @@ def test_allows_an_inline_comment_next_to_a_bot_thread_or_a_human_one(gate):
         {
             "path": "t/01-foo.t",
             "line": 9,
-            "body": "The retry loop drops the last error.",
+            "body": "non-blocking: the retry loop drops the last error.",
         },
-        {"path": "t/01-foo.t", "line": 11, "body": "The guard is unreachable."},
+        {
+            "path": "t/01-foo.t",
+            "line": 11,
+            "body": "non-blocking: the guard is unreachable.",
+        },
     ]
     code, out = gate(inline=inline, threads=threads)
     assert code == 0, out["errors"]
@@ -1787,3 +1791,109 @@ def test_an_approval_lists_only_the_minor_points(gate):
     assert code == 0, out["errors"]
     assert out["open_points"].startswith("non-blocking:\n- [`t/01-foo.t:9`]")
     assert "t/01-foo.t:3" not in out["body"]
+
+
+BLOCKER = "blocking: the empty case dies when a job has no result."
+SEEN = "Basis: review-checklist.md; skills: none\nRead only:\n"
+
+
+@pytest.mark.parametrize("body", [BLOCKER, f"**{BLOCKER}", "The empty case dies."])
+@pytest.mark.parametrize("read", ["", "- the caller passes undef\n"])
+def test_a_blocking_finding_needs_a_cited_line(gate, body, read):
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": body}]
+    code, out = gate(report=SEEN + read, inline=inline, event="REQUEST_CHANGES")
+    assert code == 1
+    assert any("1 blocking finding(s), 0 report" in e for e in out["errors"])
+
+
+@pytest.mark.parametrize(
+    ("draft", "inline"),
+    [
+        ("The spec still ships the removed script, the build breaks.\n", []),
+        ("", [{"path": "t/01-foo.t", "line": 3, "body": "non-blocking: rename it."}]),
+    ],
+)
+def test_a_block_needs_a_cited_line_whatever_the_label(gate, draft, inline):
+    review = {"draft": draft, "inline": inline, "event": "REQUEST_CHANGES"}
+    code, out = gate(report=SEEN, **review)
+    assert code == 1
+    assert any("1 blocking finding(s), 0 report" in e for e in out["errors"])
+
+    threads = [comment(7, "blocking: x", path="t/02-foo.t", line=3)]
+    code, out = gate(report=SEEN, threads=threads, **review)
+    assert code == 0, out["errors"]
+
+
+def test_a_line_that_was_not_verified_backs_no_block(gate):
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": BLOCKER}]
+    report = SEEN + "- `lib/Foo.pm:1` not verified (no execution)\n"
+    code, out = gate(report=report, inline=inline, event="REQUEST_CHANGES")
+    assert code == 1
+    assert any("1 blocking finding(s), 0 report" in e for e in out["errors"])
+
+
+def test_an_approval_carries_no_blocking_finding(gate):
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": BLOCKER}]
+    code, out = gate(inline=inline, event="APPROVE")
+    assert code == 1
+    assert any("an APPROVE carries a blocking finding" in e for e in out["errors"])
+
+
+def test_every_blocking_finding_needs_its_own_line(gate):
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": BLOCKER}]
+    draft = "**blocking**: the spec file still ships the removed script.\n"
+    report = SEEN + "- `lib/Foo.pm:12` passes undef on an empty job\n"
+    code, out = gate(draft=draft, report=report, inline=inline, event="REQUEST_CHANGES")
+    assert code == 1
+    assert any("2 blocking finding(s), 1 report" in e for e in out["errors"])
+
+    report += "- `openQA.spec:30-32` lists the script\n"
+    code, out = gate(draft=draft, report=report, inline=inline, event="REQUEST_CHANGES")
+    assert code == 0, out["errors"]
+
+
+def test_a_verified_command_backs_a_blocking_finding(gate):
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": BLOCKER}]
+    code, out = gate(inline=inline, event="REQUEST_CHANGES")
+    assert code == 0, out["errors"]
+
+
+def test_a_minor_point_needs_no_cited_line(gate):
+    inline = [{"path": "t/01-foo.t", "line": 3, "body": "non-blocking: rename it."}]
+    code, out = gate(
+        draft="non-blocking: not verified (no execution).\n",
+        report=SEEN,
+        inline=inline,
+    )
+    assert code == 0, out["errors"]
+
+
+@pytest.mark.parametrize("lines", ["41", "0", "39-41", "9-7"])
+def test_rejects_a_cited_line_outside_the_file(gate, lines):
+    code, out = gate(report=f"{SEEN}- `lib/Foo.pm:{lines}` passes undef\n")
+    assert code == 1
+    assert f"read-only line {lines} outside lib/Foo.pm (1..40)" in out["errors"]
+
+
+def test_rejects_a_cited_path_missing_at_head(gate):
+    calls = []
+
+    def run(cmd, cwd=None):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 128, "", "fatal: path does not exist")
+
+    code, out = gate(report=f"{SEEN}- `lib/Gone.pm:3` passes undef\n", run=run)
+    assert code == 1
+    assert "read-only path missing at head: lib/Gone.pm" in out["errors"]
+    assert calls[-1][-3:] == ["cat-file", "blob", f"{HEAD}:lib/Gone.pm"]
+
+
+def test_cited_lines_are_counted_in_a_real_repository(gate, tmp_path, monkeypatch):
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t"]
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "latin.txt").write_bytes(b"caf\xe9\nend\n")
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "x", "--no-gpg-sign"]):
+        subprocess.run([*git, *args], check=True)
+    monkeypatch.chdir(tmp_path)
+    assert gate.module.line_count("HEAD", "lib/latin.txt") == 2
+    assert gate.module.line_count("HEAD", "lib") is None

@@ -1679,7 +1679,11 @@ def test_run_review_writes_log_and_detects_block(sut, tmp_path, mocker):
         make_candidate(sut), tmp_path, dry_run=False, log_dir=log, timeout=5
     )
     assert outcome == sut.ReviewOutcome(
-        ok=True, skipped=False, log=log / "os-autoinst-openQA-1.log", head="abc"
+        ok=True,
+        skipped=False,
+        log=log / "os-autoinst-openQA-1.log",
+        head="abc",
+        checkout=tmp_path,
     )
     assert outcome.log.exists()
 
@@ -2731,6 +2735,19 @@ def test_revalidate_returns_the_gate_result(sut, tmp_path, mocker):
     )
 
 
+def test_the_host_runs_the_gate_in_the_checkout(sut, tmp_path, monkeypatch, mocker):
+    monkeypatch.chdir(tmp_path)
+    run = mocker.patch.object(
+        sut, "run", return_value=MagicMock(returncode=1, stdout="refused", stderr="")
+    )
+    handover = sut.Handover(Path("logs/pr"), "COMMENT", "", ())
+
+    sut.post_handover(make_candidate(sut), handover, head="h1", checkout=Path("/repo"))
+
+    assert run.call_args.kwargs["cwd"] == Path("/repo")
+    assert str(tmp_path / "logs/pr/draft.md") in run.call_args.args[0]
+
+
 def test_reply_args_address_the_thread(sut):
     args = sut.reply_args(
         make_candidate(sut, number=7), {"id": 5, "body": "Still open."}
@@ -2896,7 +2913,11 @@ def test_settle_posts_the_replies_of_a_skipped_run(
     ) == (True, "")
     assert post.call_count == posts
     if posts:
-        assert post.call_args.kwargs == {"head": "h", "replies_only": True}
+        assert post.call_args.kwargs == {
+            "head": "h",
+            "checkout": None,
+            "replies_only": True,
+        }
 
 
 def test_confirm_posted_makes_no_forge_write(sut, mocker):

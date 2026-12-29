@@ -295,6 +295,7 @@ class ReviewOutcome:
     deferred: bool = False
     replied: bool = False
     head: str = ""
+    checkout: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -2106,6 +2107,7 @@ def read_handover(cand: Candidate, directory: Path) -> Handover:
 
 def gate_args(cand: Candidate, directory: Path, event: str) -> list[str]:
     """Return the claim-gate call that re-validates a handover on the host."""
+    directory = directory.resolve()
     return [
         sys.executable,
         str(GATE_TOOL),
@@ -2133,9 +2135,14 @@ def gate_args(cand: Candidate, directory: Path, event: str) -> list[str]:
     ]
 
 
-def revalidate(cand: Candidate, handover: Handover) -> tuple[dict[str, Any], str]:
-    """Re-run the claim gate on the handover and return its result, or nothing and the refusal."""
-    res = run(gate_args(cand, handover.directory, handover.event))
+def revalidate(
+    cand: Candidate, handover: Handover, checkout: Path | None = None
+) -> tuple[dict[str, Any], str]:
+    """Re-run the claim gate on the handover and return its result, or nothing and the refusal.
+
+    The gate looks up the cited lines in the repository it runs in, so it runs in the checkout.
+    """
+    res = run(gate_args(cand, handover.directory, handover.event), cwd=checkout)
     if res.returncode != 0:
         detail = " ".join((res.stdout or res.stderr).split())[:300]
         return {}, detail
@@ -2279,14 +2286,19 @@ def reply_landed(cand: Candidate, reply: dict[str, Any]) -> bool:
 
 
 def post_handover(
-    cand: Candidate, handover: Handover, *, head: str, replies_only: bool = False
+    cand: Candidate,
+    handover: Handover,
+    *,
+    head: str,
+    checkout: Path | None = None,
+    replies_only: bool = False,
 ) -> tuple[bool, str]:
     """Validate the handover, answer the open threads first, then post one review unless told not to.
 
     A reply that did not land aborts before the review; a review that fails after replies landed is
     reported with the threads it left behind, and nothing is retried.
     """
-    gate, refusal = revalidate(cand, handover)
+    gate, refusal = revalidate(cand, handover, checkout)
     if not gate:
         return False, f"claim gate rejected the handover: {refusal}"
     landed = []
@@ -2442,6 +2454,7 @@ def run_review(
         deferred=deferred,
         replied=skipped and review_replied(output),
         head=head,
+        checkout=checkout,
     )
 
 
@@ -2800,7 +2813,11 @@ def post_and_confirm(
     if state is not None and state.head != outcome.head:
         return False, f"head moved to {state.head[:7]} during the review"
     posted, reason = post_handover(
-        cand, handover, head=outcome.head, replies_only=outcome.replied
+        cand,
+        handover,
+        head=outcome.head,
+        checkout=outcome.checkout,
+        replies_only=outcome.replied,
     )
     if not posted:
         return False, reason
