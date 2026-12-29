@@ -1786,6 +1786,7 @@ def test_parse_args_defaults(sut):
     assert args.runner_args == []
     assert args.watch is False
     assert args.interval == sut.DEFAULT_INTERVAL
+    assert args.defer_retry == sut.DEFER_RETRY_S
 
 
 def test_parse_args_rejects_unknown_runner(sut):
@@ -3528,30 +3529,37 @@ def test_run_review_points_the_report_at_the_log_dir(sut, tmp_path, mocker):
     )
 
 
-def test_checks_pending_treats_a_held_workflow_run_as_pending(sut):
-    runs = [
+@pytest.mark.parametrize(
+    "held_run",
+    [
         {
             "name": "Various Checks",
             "status": "completed",
             "conclusion": "action_required",
         },
+        {"name": "Various Checks", "status": "action_required", "conclusion": None},
+    ],
+)
+def test_checks_pending_treats_a_held_workflow_run_as_pending(sut, held_run):
+    runs = [
+        held_run,
         {"name": "Perl author tests", "status": "completed", "conclusion": "success"},
     ]
 
     assert sut.checks_pending(runs) is True
+    assert sut.approval_held(runs) is True
 
 
 def test_checks_pending_treats_a_running_workflow_run_as_pending(sut):
-    assert (
-        sut.checks_pending(
-            [{"name": "YAML-lint", "status": "in_progress", "conclusion": None}]
-        )
-        is True
-    )
+    runs = [{"name": "YAML-lint", "status": "in_progress", "conclusion": None}]
+
+    assert sut.checks_pending(runs) is True
+    assert sut.approval_held(runs) is False
 
 
 def test_checks_pending_treats_no_workflow_runs_as_pending(sut):
     assert sut.checks_pending([]) is True
+    assert sut.approval_held([]) is False
 
 
 def test_checks_pending_is_false_once_non_ci_workflow_runs_finished(sut):
@@ -3627,6 +3635,10 @@ def test_review_candidate_defers_a_skip_while_ci_waits_for_approval(
     assert ok is True
     assert skips == {}
     assert not (tmp_path / sut.SKIP_LEDGER).exists()
+    assert (
+        sut.load_deferrals(tmp_path / sut.DEFER_LEDGER)["openSUSE/qem-bot#744"]["held"]
+        is True
+    )
 
 
 def test_review_candidate_records_a_skip_once_ci_finished(sut, mocker, tmp_path):
@@ -3734,6 +3746,15 @@ def test_deferral_active_releases_the_head_once_the_cooldown_has_passed(sut):
     assert sut.deferral_active(row, "abc", now=now, cooldown=1800) is False
 
 
+def test_deferral_active_uses_the_long_cooldown_for_a_held_run(sut):
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+    inside = {"head": "abc", "at": "2026-11-30T11:40:00Z", "held": True}
+    expired = {"head": "abc", "at": "2026-11-30T11:20:00Z", "held": True}
+
+    assert sut.deferral_active(inside, "abc", now=now, cooldown=300) is True
+    assert sut.deferral_active(expired, "abc", now=now, cooldown=300) is False
+
+
 def test_deferral_active_releases_a_new_head_at_once(sut):
     now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
     row = {"head": "abc", "at": "2026-11-30T11:59:00Z"}
@@ -3749,7 +3770,15 @@ def test_deferral_active_is_false_without_a_record(sut):
 
 def test_deferral_ledger_round_trip_and_malformed_cache(sut, tmp_path):
     path = tmp_path / "deferred.json"
-    deferrals = {"o/r#7": {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 1}}
+    deferrals = {
+        "o/r#7": {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 1},
+        "o/r#8": {
+            "head": "def",
+            "at": "2026-11-30T11:00:00Z",
+            "count": 2,
+            "held": True,
+        },
+    }
     sut.save_deferrals(path, deferrals)
 
     assert sut.load_deferrals(path) == deferrals
@@ -3811,7 +3840,7 @@ def test_main_stops_at_the_attempt_ceiling(sut, tmp_path, mocker, cache, capsys)
     )
 
 
-def test_a_head_is_parked_after_repeated_deferrals(
+def test_a_held_head_is_parked_after_repeated_deferrals(
     sut, tmp_path, mocker, cache, capsys
 ):
     facts = make_facts(sut, number=1)
@@ -3823,6 +3852,7 @@ def test_a_head_is_parked_after_repeated_deferrals(
                 "head": facts.state.head,
                 "at": sut.stamp_hours_ago(2),
                 "count": 2,
+                "held": True,
             }
         },
     )
@@ -3831,17 +3861,19 @@ def test_a_head_is_parked_after_repeated_deferrals(
     mocker.patch.object(
         sut, "pr_state", return_value=make_state(sut, head=facts.state.head)
     )
-    mocker.patch.object(sut, "checks_pending", return_value=True)
-    run_review = mocker.patch.object(
+    mocker.patch.object(
         sut,
-        "run_review",
-        return_value=make_outcome(sut, ok=True, skipped=True, log="/log/1"),
+        "head_runs",
+        return_value=[
+            {"name": "ci", "status": "completed", "conclusion": "action_required"}
+        ],
     )
+    run_review = mocker.patch.object(sut, "run_review")
     sut.main(
         ["--owner", "os-autoinst", "--limit", "1", "--log-dir", str(tmp_path / "logs")]
     )
     err = capsys.readouterr().err
-    assert run_review.call_count == 1
+    assert run_review.call_count == 0
     assert "skip  os-autoinst/openQA#1" in err
     assert "parked after 3 deferrals" in err
     assert sut.load_skips(cache / sut.SKIP_LEDGER)
@@ -3905,7 +3937,7 @@ def test_record_deferral_keys_the_head_and_stamps_it(sut, tmp_path, mocker):
 
 def test_owed_work_holds_a_deferred_head_during_its_cooldown(sut):
     facts = make_facts(sut, head="abc", repo="o/r", number=3)
-    deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T11:50:00Z"}}
+    deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T11:58:00Z"}}
     now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
     candidates, owed = sut.owed_work(
@@ -3918,7 +3950,7 @@ def test_owed_work_holds_a_deferred_head_during_its_cooldown(sut):
 
 def test_owed_work_reviews_a_deferred_head_after_the_cooldown(sut):
     facts = make_facts(sut, head="abc", repo="o/r", number=3)
-    deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T10:00:00Z"}}
+    deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T11:54:00Z"}}
     now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
     candidates, _owed = sut.owed_work(
@@ -3928,9 +3960,29 @@ def test_owed_work_reviews_a_deferred_head_after_the_cooldown(sut):
     assert [cand.number for cand in candidates] == [3]
 
 
+def test_owed_work_holds_a_held_head_past_the_pending_cooldown(sut):
+    facts = make_facts(sut, head="abc", repo="o/r", number=3)
+    deferrals = {
+        "o/r#3": {
+            "head": "abc",
+            "at": "2026-11-30T11:50:00Z",
+            "count": 1,
+            "held": True,
+        }
+    }
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+    candidates, owed = sut.owed_work(
+        [facts], "bot", skips={}, cutoff="2026-01-01", deferrals=deferrals, now=now
+    )
+
+    assert candidates == []
+    assert owed == {}
+
+
 def test_owed_work_holds_a_requested_head_during_its_deferral(sut):
     facts = make_facts(sut, head="abc", repo="o/r", number=3, requested=("bot",))
-    deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T11:50:00Z"}}
+    deferrals = {"o/r#3": {"head": "abc", "at": "2026-11-30T11:58:00Z"}}
     now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
     candidates, owed = sut.owed_work(
@@ -4002,6 +4054,168 @@ def test_review_candidate_records_a_deferral_while_ci_waits(sut, mocker, tmp_pat
 
     assert deferrals["openSUSE/qem-bot#744"]["head"] == "3f987d4"
     assert sut.load_deferrals(tmp_path / sut.DEFER_LEDGER) == deferrals
+
+
+def test_review_candidate_retry_defers_running_ci_without_a_session(
+    sut, mocker, tmp_path, capsys
+):
+    key = "os-autoinst/openQA#1"
+    deferrals = {key: {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 2}}
+    mocker.patch.object(sut, "stamp_now", return_value="2026-11-30T11:05:00Z")
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[{"name": "ci", "status": "in_progress", "conclusion": None}],
+    )
+    run_review = mocker.patch.object(
+        sut,
+        "run_review",
+        side_effect=AssertionError("pending CI must not start a session"),
+    )
+    record_wait = mocker.patch.object(sut, "record_wait")
+
+    ok = sut.review_candidate(
+        make_candidate(sut),
+        make_state(sut, head="abc"),
+        ("C3", "2026-01-01T00:00:00Z"),
+        args=review_args(),
+        checkouts={},
+        log_dir=tmp_path,
+        login="bot",
+        skips={},
+        cache=tmp_path,
+        deferrals=deferrals,
+    )
+
+    assert ok is True
+    assert run_review.call_count == 0
+    record_wait.assert_not_called()
+    assert deferrals[key] == {
+        "head": "abc",
+        "at": "2026-11-30T11:05:00Z",
+        "count": 2,
+    }
+    assert not (tmp_path / sut.SKIP_LEDGER).exists()
+    err = capsys.readouterr().err
+    assert "defer  os-autoinst/openQA#1" in err
+    assert "checks pending" in err
+
+
+def test_review_candidate_retry_counts_a_held_run_without_a_session(
+    sut, mocker, tmp_path, capsys
+):
+    key = "os-autoinst/openQA#1"
+    deferrals = {key: {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 1}}
+    mocker.patch.object(sut, "stamp_now", return_value="2026-11-30T11:05:00Z")
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[
+            {"name": "ci", "status": "completed", "conclusion": "action_required"}
+        ],
+    )
+    run_review = mocker.patch.object(
+        sut,
+        "run_review",
+        side_effect=AssertionError("held CI must not start a session"),
+    )
+
+    ok = sut.review_candidate(
+        make_candidate(sut),
+        make_state(sut, head="abc"),
+        ("C3", "2026-01-01T00:00:00Z"),
+        args=review_args(),
+        checkouts={},
+        log_dir=tmp_path,
+        login="bot",
+        skips={},
+        cache=tmp_path,
+        deferrals=deferrals,
+    )
+
+    assert ok is True
+    assert run_review.call_count == 0
+    assert deferrals[key] == {
+        "head": "abc",
+        "at": "2026-11-30T11:05:00Z",
+        "count": 2,
+        "held": True,
+    }
+    assert "CI held for approval" in capsys.readouterr().err
+
+
+def test_review_candidate_retry_runs_once_ci_finished(sut, mocker, tmp_path, capsys):
+    key = "os-autoinst/openQA#1"
+    deferrals = {key: {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 1}}
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[{"name": "ci", "status": "completed", "conclusion": "success"}],
+    )
+    run_review = mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(sut, ok=True, log=tmp_path / "1.log"),
+    )
+    mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
+
+    ok = sut.review_candidate(
+        make_candidate(sut),
+        make_state(sut, head="abc"),
+        ("C3", "2026-01-01T00:00:00Z"),
+        args=review_args(dry_run=True),
+        checkouts={},
+        log_dir=tmp_path,
+        login="bot",
+        skips={},
+        cache=tmp_path,
+        deferrals=deferrals,
+    )
+
+    assert ok is True
+    assert run_review.call_count == 1
+    assert "ok  os-autoinst/openQA#1" in capsys.readouterr().err
+
+
+def test_review_candidate_parks_after_repeated_session_deferrals(
+    sut, mocker, tmp_path, capsys
+):
+    key = "os-autoinst/openQA#1"
+    deferrals = {key: {"head": "abc", "at": "2026-11-30T11:00:00Z", "count": 2}}
+    skips: dict[str, str] = {}
+    mocker.patch.object(sut, "ensure_checkout", return_value=tmp_path)
+    mocker.patch.object(
+        sut,
+        "head_runs",
+        return_value=[{"name": "ci", "status": "completed", "conclusion": "success"}],
+    )
+    mocker.patch.object(
+        sut,
+        "run_review",
+        return_value=make_outcome(
+            sut, ok=True, skipped=True, deferred=True, log="/log/1"
+        ),
+    )
+    mocker.patch.object(sut, "confirm_posted", return_value=(True, ""))
+
+    ok = sut.review_candidate(
+        make_candidate(sut),
+        make_state(sut, head="abc"),
+        ("C3", "2026-01-01T00:00:00Z"),
+        args=review_args(dry_run=True),
+        checkouts={},
+        log_dir=tmp_path,
+        login="bot",
+        skips=skips,
+        cache=tmp_path,
+        deferrals=deferrals,
+    )
+
+    assert ok is True
+    assert key in skips
+    err = capsys.readouterr().err
+    assert "skip  os-autoinst/openQA#1" in err
+    assert "parked after 3 deferrals" in err
 
 
 @pytest.mark.parametrize(

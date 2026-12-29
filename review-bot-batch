@@ -23,12 +23,13 @@ so a later cycle does not ask again, unless the PR carries a review request from
 also gets ``--requested`` in the session so it posts its own independent verdict. A skip is
 recorded only once the head's CI is finished:
 while a workflow run of the head is held for approval (``action_required``) or still running, the
-cycle prints ``defer`` and records the head in ``<cache>/deferred.json`` instead, and
-``--defer-retry`` (default 1800 s) keeps it from costing a session every cycle; after
-``DEFER_PARK_AFTER`` deferrals of one head the PR is parked in the skip ledger, because a CI that
-never ran will not run by waiting. A review that resolves to ``APPROVE`` may release the held run
-of a first-time contributor in an allowlisted repository (``APPROVAL_REPOS``) and re-read the CI
-after.
+cycle prints ``defer`` and records the head in ``<cache>/deferred.json`` instead. A retry checks
+the head's workflow runs before starting a session, so pending CI costs no session;
+``--defer-retry`` (default 300 s) spaces those checks while a run held for approval waits
+``HELD_RETRY_S`` (1800 s); after ``DEFER_PARK_AFTER`` held-run deferrals the PR is parked in the
+skip ledger, because a CI that never ran will not run by waiting. A review that resolves to
+``APPROVE`` may release the held run of a first-time contributor in an allowlisted repository
+(``APPROVAL_REPOS``) and re-read the CI after.
 The runner defaults to ``pi --no-mcp -p "/review-as-bot <url> --post"``; ``--runner opencode`` uses
 ``opencode run --command review-as-bot`` instead. The nested runner gets an allowlisted environment
 instead of the caller's. GitHub calls use ``gh-as-bot`` locally; setting ``REVIEW_BOT_GH=gh`` makes
@@ -133,7 +134,8 @@ SKIP_MAX_AGE_DAYS = 7
 DEFER_LEDGER = "deferred.json"
 APPROVAL_ASSOCIATIONS = frozenset({"FIRST_TIME_CONTRIBUTOR", "CONTRIBUTOR"})
 APPROVAL_REPOS = frozenset({"openSUSE/qem-bot"})
-DEFER_RETRY_S = 1800
+DEFER_RETRY_S = 300
+HELD_RETRY_S = 1800
 WAITS_FILE = "waits.csv"
 WAIT_HEADER = "# v3 stamp,repo,number,cycle,class,owed_since,wait_seconds,outcome"
 WAIT_COLUMNS_V3 = 8
@@ -1225,6 +1227,19 @@ def head_runs(repo: str, head: str) -> list[dict[str, Any]]:
     return list(json.loads(res.stdout or "{}").get("workflow_runs") or [])
 
 
+def run_held(run: dict[str, Any]) -> bool:
+    """Return whether a workflow run waits for a human to approve it."""
+    return (
+        run.get("status") == "action_required"
+        or run.get("conclusion") == "action_required"
+    )
+
+
+def approval_held(runs: list[dict[str, Any]]) -> bool:
+    """Return whether any workflow run of a head waits for approval."""
+    return any(run_held(run) for run in runs)
+
+
 def checks_pending(runs: list[dict[str, Any]]) -> bool:
     """Tell whether a head still waits on CI that a human has not yet released or that has not finished.
 
@@ -1235,8 +1250,7 @@ def checks_pending(runs: list[dict[str, Any]]) -> bool:
     if not runs:
         return True
     return any(
-        run.get("status") in PENDING_RUN_STATES
-        or run.get("conclusion") == "action_required"
+        run.get("status") in PENDING_RUN_STATES or run_held(run)
         for run in runs
     )
 
@@ -1315,6 +1329,8 @@ def load_deferrals(path: Path) -> dict[str, dict[str, Any]]:
             "at": row["at"],
             "count": count if isinstance(count, int) else 1,
         }
+        if row.get("held") is True:
+            kept[key]["held"] = True
     return kept
 
 
@@ -1327,25 +1343,45 @@ def save_deferrals(path: Path, deferrals: dict[str, dict[str, Any]]) -> None:
 
 
 def record_deferral(
-    path: Path, cand: Candidate, state: PrState, deferrals: dict[str, dict[str, Any]]
+    path: Path,
+    cand: Candidate,
+    state: PrState,
+    deferrals: dict[str, dict[str, Any]],
+    *,
+    held: bool = False,
+    count_attempt: bool = True,
 ) -> None:
-    """Remember that CI held this head; the cooldown in ``owed_work`` keeps it from a session every cycle."""
+    """Remember that CI held this head and refresh its cooldown stamp.
+
+    A pre-check refresh of pending CI sets ``count_attempt=False`` so cheap waits do not consume the
+    deferral attempts that park a CI held for approval.
+    """
     key = skip_key(cand.repo, cand.number)
     previous = deferrals.get(key) or {}
-    count = (
-        int(previous.get("count", 0)) + 1 if previous.get("head") == state.head else 1
-    )
-    deferrals[key] = {"head": state.head, "at": stamp_now(), "count": count}
+    same = previous.get("head") == state.head
+    count = int(previous.get("count", 0)) if same else 0
+    if count_attempt:
+        count += 1
+    row: dict[str, Any] = {"head": state.head, "at": stamp_now(), "count": count}
+    if held:
+        row["held"] = True
+    deferrals[key] = row
     save_deferrals(path, deferrals)
 
 
 def deferral_active(
-    row: dict[str, Any] | None, head: str, *, now: datetime, cooldown: float
+    row: dict[str, Any] | None,
+    head: str,
+    *,
+    now: datetime,
+    cooldown: float,
+    held_cooldown: float = HELD_RETRY_S,
 ) -> bool:
     """Tell whether a deferred head is still inside its cooldown; a new head or an old stamp is not."""
     if row is None or row["head"] != head:
         return False
-    return (now - parse_stamp(row["at"])).total_seconds() < cooldown
+    wait = held_cooldown if row.get("held") else cooldown
+    return (now - parse_stamp(row["at"])).total_seconds() < wait
 
 
 def record_skip(
@@ -1512,6 +1548,7 @@ def owed_work(
     deferrals: dict[str, dict[str, Any]] | None = None,
     now: datetime | None = None,
     cooldown: float = DEFER_RETRY_S,
+    held_cooldown: float = HELD_RETRY_S,
 ) -> tuple[list[Candidate], dict[tuple[str, int], tuple[str, str]]]:
     """Return the PRs that owe the bot work and, per PR, the urgency class and the owed-since stamp.
 
@@ -1541,7 +1578,11 @@ def owed_work(
             continue
         held = (deferrals or {}).get(skip_key(facts.repo, facts.number))
         if not recheck and deferral_active(
-            held, state.head, now=clock, cooldown=cooldown
+            held,
+            state.head,
+            now=clock,
+            cooldown=cooldown,
+            held_cooldown=held_cooldown,
         ):
             continue
         due = obligation(facts, cutoff=cutoff) or (
@@ -2253,12 +2294,7 @@ def may_approve_run(
 
 def held_run_ids(repo: str, head: str) -> list[int]:
     """Return the ids of the workflow runs of a head that wait for approval."""
-    return [
-        int(run["id"])
-        for run in head_runs(repo, head)
-        if run.get("conclusion") == "action_required"
-        or run.get("status") == "action_required"
-    ]
+    return [int(run["id"]) for run in head_runs(repo, head) if run_held(run)]
 
 
 def approve_held_runs(facts: PrFacts, *, verdict: str, dry_run: bool) -> list[int]:
@@ -2465,7 +2501,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=DEFER_RETRY_S,
         metavar="SECONDS",
-        help="wait this long before asking again about a head whose CI is held for approval (default: %(default)s)",
+        help=(
+            "wait this long before re-checking a head whose CI is still running "
+            f"(default: {DEFER_RETRY_S:.0f}; runs held for approval wait {HELD_RETRY_S} s)"
+        ),
     )
     parser.add_argument(
         "--recheck",
@@ -2628,15 +2667,15 @@ def track_outcome(
 ) -> tuple[bool, bool]:
     """Record what one session decided and return whether it deferred and whether it was parked.
 
-    A head whose CI stays pending is deferred until ``DEFER_PARK_AFTER`` attempts have proved that
-    waiting is futile; then it is parked in the skip ledger, so no cooldown brings it back.
+    A head whose CI stays pending is deferred; a run held for approval is parked after
+    ``DEFER_PARK_AFTER`` attempts have proved that waiting is futile, so no cooldown brings it back.
     """
     if outcome.withheld:
         record_skip(cache / SKIP_LEDGER, cand, state, skips)
         return False, False
-    pending = outcome.skipped and (
-        outcome.deferred or checks_pending(head_runs(cand.repo, state.head))
-    )
+    runs = head_runs(cand.repo, state.head) if outcome.skipped else []
+    pending = outcome.skipped and (outcome.deferred or checks_pending(runs))
+    held_check = pending and approval_held(runs)
     held = deferrals.get(skip_key(cand.repo, cand.number)) or {}
     count = int(held.get("count", 0)) if held.get("head") == state.head else 0
     deferred = pending and 1 + count < DEFER_PARK_AFTER
@@ -2644,8 +2683,49 @@ def track_outcome(
     if (outcome.skipped and not pending) or parked:
         record_skip(cache / SKIP_LEDGER, cand, state, skips)
     if deferred:
-        record_deferral(cache / DEFER_LEDGER, cand, state, deferrals)
+        record_deferral(
+            cache / DEFER_LEDGER,
+            cand,
+            state,
+            deferrals,
+            held=held_check,
+        )
     return deferred, parked
+
+
+def precheck_deferral(
+    cand: Candidate,
+    state: PrState,
+    label: str,
+    *,
+    cache: Path,
+    skips: dict[str, str],
+    deferrals: dict[str, dict[str, Any]],
+    runs: list[dict[str, Any]],
+) -> bool:
+    """Defer a retried head whose CI is still pending without spending a review session."""
+    held = approval_held(runs)
+    previous = deferrals.get(skip_key(cand.repo, cand.number)) or {}
+    count = int(previous.get("count", 0)) if previous.get("head") == state.head else 0
+    if held and 1 + count >= DEFER_PARK_AFTER:
+        record_skip(cache / SKIP_LEDGER, cand, state, skips)
+        print(
+            f"skip  {cand.repo}#{cand.number}  {label}  "
+            f"parked after {DEFER_PARK_AFTER} deferrals, CI did not run",
+            file=sys.stderr,
+        )
+        return True
+    record_deferral(
+        cache / DEFER_LEDGER,
+        cand,
+        state,
+        deferrals,
+        held=held,
+        count_attempt=held,
+    )
+    reason = "CI held for approval" if held else "checks pending"
+    print(f"defer  {cand.repo}#{cand.number}  {label}  {reason}", file=sys.stderr)
+    return True
 
 
 def review_candidate(
@@ -2665,6 +2745,19 @@ def review_candidate(
 ) -> bool:
     """Review one candidate and return whether its head now needs no further review."""
     label = f"{owed[0]} {format_wait(wait_seconds(owed[1]))}"
+    deferred_row = (deferrals or {}).get(skip_key(cand.repo, cand.number))
+    if deferred_row and deferred_row.get("head") == state.head:
+        runs = head_runs(cand.repo, state.head)
+        if checks_pending(runs):
+            return precheck_deferral(
+                cand,
+                state,
+                label,
+                cache=cache,
+                skips=skips,
+                deferrals=deferrals if deferrals is not None else {},
+                runs=runs,
+            )
     print(
         f"reviewing {cand.repo}#{cand.number} ({label}): {cand.title[:60]}",
         file=sys.stderr,
