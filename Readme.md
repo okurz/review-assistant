@@ -17,12 +17,13 @@ reference implementation, not a copy of another checkout.
 | `review-loop-record`, `review-loop-shim/` | cycle findings record, `gh-as-bot` shim for loop runs |
 | `pi-review-bwrap`, `review-sandbox-argv` | the sandbox: allowlist, bind list, systemd scope |
 | `review-quality` | host-versus-sandbox quality comparison |
+| `review-replay` | replay of frozen pull requests against human review points, see `doc/replay.md` |
 | `commands/review-as-bot.md` | the command: triage, findings, verdict, replies, submission |
 | `commands/review-as-bot-batch.md` | the batch entry point: one isolated session per PR |
 | `tools/verify-review-claims.py` | the claim gate: composes the body, checks evidence, threads and the verdict, prints the issue comments for the session |
 | `review-checklist.md` | the checklist the command reads as the basis of every review |
 | `review-elevated-risk.md` | the mandatory items when the head's CI is not green |
-| `tests/` | tests for the driver, the sandbox, the quality run and the gate |
+| `tests/` | tests for the driver, the sandbox, the quality run, the replay and the gate |
 
 ## Install
 
@@ -42,6 +43,7 @@ cd ~/bin
 ln -sf ../local/os-autoinst/review-assistant/review-bot-batch review-bot-batch
 ln -sf ../local/os-autoinst/review-assistant/review-bot-cleanup review-bot-cleanup
 ln -sf ../local/os-autoinst/review-assistant/review-quality review-quality
+ln -sf ../local/os-autoinst/review-assistant/review-replay review-replay
 ln -sf ../local/os-autoinst/review-assistant/review-sandbox-argv review-sandbox-argv
 ln -sf ../local/os-autoinst/review-assistant/pi-review-bwrap pi-review-bwrap
 ln -sf ../local/os-autoinst/review-assistant/review-loop-supervise review-loop-supervise
