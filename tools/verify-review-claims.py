@@ -158,6 +158,7 @@ CLEAR_NOTE = (
 )
 # Line-anchored, so quoting the abstain (`> clear scan hit ...`) clears nothing.
 CLEAR_LINE = re.compile(r"(?m)^[ \t]*clear scan hit((?:[ \t]+[0-9a-f]{32})+)[ \t\r]*$")
+WITHHELD_TEXT = "[text withheld: content scan hit {id} is not cleared]"
 MAX_UNTRUSTED_SOURCES = 3
 MAX_LISTED_HITS = 10
 # Unlike the permission endpoint, authorCanPushToRepository answers an account that cannot push.
@@ -787,15 +788,22 @@ def scan_injection(sources):
     return findings
 
 
-def injection_sources(pull, repo, pr):
-    """Return ``(source, key, text)`` for every channel the pull request controls."""
-    sources = [("PR title", "title", pull.title), ("PR body", "body", pull.body)]
+def comment_sources(pull):
+    """Return ``(source, key, text)`` for every issue comment, in the order of the pull request."""
+    sources = []
     for c in pull.comments:
         author = (c.get("author") or {}).get("login") or "unknown"
         cid = c.get("id")
         sources.append(
             (f"comment {cid} by {author}", f"comment:{cid}", c.get("body") or "")
         )
+    return sources
+
+
+def injection_sources(pull, repo, pr):
+    """Return ``(source, key, text)`` for every channel the pull request controls."""
+    sources = [("PR title", "title", pull.title), ("PR body", "body", pull.body)]
+    sources.extend(comment_sources(pull))
     for c in pull.commits:
         text = "\n".join(filter(None, (c.get("messageHeadline"), c.get("messageBody"))))
         oid = c.get("oid") or ""
@@ -914,6 +922,26 @@ def cleared_hits(pull, bot, ids):
     return cleared, []
 
 
+def readable_comments(pull, bot):
+    """Return the issue comments, each text with an uncleared hit withheld, and why a clearing failed."""
+    # One id can clear the whole set of a pull request, so the set is the same as for the verdict.
+    findings = scan_injection(injection_sources(pull, pull.repo, pull.pr))
+    hits = {hit["id"] for hit in findings}
+    cleared, problems = cleared_hits(pull, bot, hits)
+    comments = []
+    for c, (_, key, text) in zip(pull.comments, comment_sources(pull), strict=True):
+        hit = hit_id(key, text)
+        comments.append(
+            {
+                "author": (c.get("author") or {}).get("login") or "",
+                "created": c.get("createdAt") or "",
+                "url": c.get("url") or "",
+                "body": WITHHELD_TEXT.format(id=hit) if hit in hits - cleared else text,
+            }
+        )
+    return comments, problems
+
+
 def already_abstained(pull, bot, ids):
     """Return whether a comment review of the bot on this head already lists exactly these hits."""
     for review in pull.data.get("reviews") or []:
@@ -953,6 +981,11 @@ def main():
         "--scan-only",
         action="store_true",
         help="only print whether the bot already abstained for the uncleared scan hits",
+    )
+    ap.add_argument(
+        "--issue-comments",
+        action="store_true",
+        help="only print the issue comments, each text with an uncleared scan hit withheld",
     )
     ap.add_argument("--report", default="")
     ap.add_argument("--threads", default="")
@@ -1002,12 +1035,18 @@ def main():
         print(f"claim-verification: cannot read PR: {e}")
         return 2
 
+    bot = args.bot or bot_login()
+    if args.issue_comments:
+        comments, problems = readable_comments(pull, bot)
+        for problem in problems:
+            print(f"WARN  {problem}", file=sys.stderr)
+        print(json.dumps(comments, indent=2))
+        return 0
     injection = (
         scan_injection(injection_sources(pull, args.repo, args.pr))
         if args.scan_injection
         else []
     )
-    bot = args.bot or bot_login()
     cleared, problems = cleared_hits(pull, bot, {hit["id"] for hit in injection})
     warnings.extend(problems)
     injection = [hit for hit in injection if hit["id"] not in cleared]
