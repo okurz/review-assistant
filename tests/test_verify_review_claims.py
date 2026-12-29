@@ -272,12 +272,13 @@ def test_leaves_a_resolved_thread_out_of_the_open_points(gate):
     assert "#discussion_r8" in out["body"]
 
 
-def test_leaves_a_withdrawn_thread_out_of_the_open_points(gate):
+@pytest.mark.parametrize("mark", [{"withdrawn": True}, {"fixed": "abc1234"}])
+def test_leaves_a_closed_thread_out_of_the_open_points(gate, mark):
     threads = [
         comment(7, "The fetch_data point.", path="t/01-foo.t", line=3),
         comment(8, "The second point.", path="t/02-foo.t", line=4),
     ]
-    threads[0]["withdrawn"] = True
+    threads[0].update(mark)
     code, out = gate(draft="", threads=threads)
     assert code == 0, out["errors"]
     assert out["still_open"] == [8]
@@ -285,40 +286,75 @@ def test_leaves_a_withdrawn_thread_out_of_the_open_points(gate):
     assert "#discussion_r8" in out["body"]
 
 
-def test_a_withdrawn_reply_takes_its_point_out_of_the_body(gate):
-    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
-    code, out = gate(
-        draft="",
-        threads=threads,
-        replies=[
-            {
-                "id": 7,
-                "body": "Addressed in abc1234: the queue now bounds its output.",
-                "withdrawn": True,
-            }
-        ],
-    )
+@pytest.mark.parametrize(
+    "closing",
+    [
+        {"body": "Retracted: the point was wrong.", "withdrawn": True},
+        {"body": "Fixed in abc1234.", "fixed": "abc1234"},
+    ],
+    ids=["withdrawn", "fixed"],
+)
+def test_a_closing_reply_takes_its_point_out_of_the_body(gate, closing):
+    threads = [thread_comment(7, login=BOT, created="2026-11-27T10:00:00Z")]
+    code, out = gate(draft="", threads=threads, replies=[{"id": 7, **closing}])
     assert code == 0, out["errors"]
     assert out["still_open"] == []
     assert "blocking:" not in out["body"]
-    assert out["replies"] == [
-        {
-            "id": 7,
-            "body": "Addressed in abc1234: the queue now bounds its output.",
-        }
+    assert out["replies"] == [{"id": 7, "body": closing["body"]}]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"body": "Still open at abc1234: x.", "fixed": "abc1234"},
+        {"body": "Fixed in 1111111.", "fixed": True},
+        {"body": "Fixed in abc1234.", "withdrawn": True},
+    ],
+)
+def test_a_closing_reply_must_say_what_its_flag_says(gate, reply):
+    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
+    code, out = gate(threads=threads, replies=[{"id": 7, **reply}])
+    assert code == 1
+    assert any("reply 7 closes its point: begin" in e for e in out["errors"])
+
+
+@pytest.mark.parametrize(
+    ("body", "flag"),
+    [
+        ("Fixed in abc1234.", {"fixed": "abc1234"}),
+        ("Retracted: x", {"withdrawn": True}),
+    ],
+)
+def test_a_point_is_closed_in_its_thread_only_once(gate, body, flag):
+    threads = [
+        comment(7, "The fetch_data point.", path="t/01-foo.t", line=3),
+        comment(8, body, reply_to=7, created="2026-11-28T10:00:00Z"),
     ]
+    code, out = gate(threads=threads, replies=[{"id": 7, "body": body, **flag}])
+    assert code == 1
+    assert any("repeats the bot's own comment" in error for error in out["errors"])
 
 
-def test_a_still_open_reply_keeps_its_point_in_the_body(gate):
+@pytest.mark.parametrize("marked", [True, False], ids=["earlier", "this-run"])
+def test_a_line_with_a_closed_thread_takes_a_new_point(gate, marked):
+    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
+    replies = []
+    if marked:
+        threads[0]["fixed"] = "abc1234"
+    else:
+        replies = [{"id": 7, "body": "Fixed in abc1234.", "fixed": "abc1234"}]
+    new = {"path": "t/01-foo.t", "line": 3, "body": "non-blocking: a new point."}
+    code, out = gate(threads=threads, replies=replies, inline=[new])
+    assert code == 0, out["errors"]
+
+
+def test_a_fixed_reply_must_name_its_commit(gate):
     threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
     code, out = gate(
-        draft="",
-        threads=threads,
-        replies=[{"id": 7, "body": "Re-checked at abc1234: still open."}],
+        threads=threads, replies=[{"id": 7, "body": "Fixed.", "fixed": "abc1234"}]
     )
-    assert code == 0, out["errors"]
-    assert out["still_open"] == [7]
-    assert "#discussion_r7" in out["body"]
+    assert code == 1
+    assert any("reply 7 names no commit" in error for error in out["errors"])
 
 
 def test_allows_an_answer_bullet_that_names_answerer_and_commit(gate):
@@ -619,7 +655,7 @@ def test_rejects_an_inline_comment_on_a_line_that_already_carries_a_bot_thread(g
     ]
     code, out = gate(inline=inline, threads=threads)
     assert code == 1
-    assert any("reply in it" in error for error in out["errors"])
+    assert any("repeats the bot's thread" in error for error in out["errors"])
 
 
 def test_allows_an_inline_comment_next_to_a_bot_thread_or_a_human_one(gate):
@@ -1381,7 +1417,7 @@ def test_allows_a_plain_link_and_a_commit_sha(gate):
     assert code == 0, out["errors"]
 
 
-def thread_comment(cid, *, login, created, reply_to=None, review=None):
+def thread_comment(cid, *, login, created, reply_to=None):
     entry = {
         "id": cid,
         "body": "a finding",
@@ -1392,47 +1428,31 @@ def thread_comment(cid, *, login, created, reply_to=None, review=None):
     }
     if reply_to:
         entry["in_reply_to_id"] = reply_to
-    if review:
-        entry["pull_request_review_id"] = review
     return entry
 
 
-def review_listing(pairs):
-    """Answer the review listing with ``(numeric id, commit)`` pairs and everything else with noise."""
-
-    def run(cmd, cwd=None):
-        if any("reviews?per_page=100" in str(part) for part in cmd):
-            return subprocess.CompletedProcess(
-                cmd, 0, "".join(f"{number}\t{commit}\n" for number, commit in pairs), ""
-            )
-        return subprocess.CompletedProcess(cmd, 0, "line\n" * 40, "")
-
-    return run
-
-
 def test_a_second_bot_comment_on_the_same_thread_is_refused(gate):
-    threads = [thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z", review=100)]
+    threads = [thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z")]
     replies = [
-        {"id": 1, "body": "Still open at abc1234, the head this was raised on: ..."}
+        {"id": 1, "body": "Still open at abc1234: the guard still reads one lock."}
     ]
 
     code, out = gate(
         draft="One finding.\n",
         threads=threads,
         replies=replies,
-        run=review_listing([(100, HEAD)]),
     )
 
     assert code == 1
-    assert any(
-        "repeats the bot's own comment at abc1234" in error for error in out["errors"]
-    ), out["errors"]
+    assert any("repeats the bot's own comment" in error for error in out["errors"]), (
+        out["errors"]
+    )
     assert out["replies"] == []
 
 
 def test_a_reply_after_a_human_answer_is_allowed(gate):
     threads = [
-        thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z", review=100),
+        thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z"),
         thread_comment(2, login="perlpunk", created="2026-12-04T08:00:00Z", reply_to=1),
     ]
     replies = [{"id": 1, "body": "Added in abc1234: the guard now reads both locks."}]
@@ -1441,7 +1461,6 @@ def test_a_reply_after_a_human_answer_is_allowed(gate):
         draft="One finding.\n",
         threads=threads,
         replies=replies,
-        run=review_listing([(100, HEAD)]),
     )
 
     assert code == 0, out["errors"]
@@ -1450,29 +1469,10 @@ def test_a_reply_after_a_human_answer_is_allowed(gate):
     ]
 
 
-def test_a_reply_on_a_thread_the_bot_last_wrote_at_another_head_is_allowed(gate):
-    threads = [thread_comment(1, login=BOT, created="2026-12-01T10:00:00Z", review=100)]
-    replies = [
-        {"id": 1, "body": "Still open at 9999999: the guard still reads one lock."}
-    ]
-
-    code, out = gate(
-        draft="One finding.\n",
-        threads=threads,
-        replies=replies,
-        run=review_listing([(100, "9999999")]),
-    )
-
-    assert code == 0, out["errors"]
-    assert len(out["replies"]) == 1
-
-
 def test_editing_the_bots_own_comment_is_accepted(gate):
     threads = [
-        thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z", review=100),
-        thread_comment(
-            2, login=BOT, created="2026-12-04T20:53:01Z", reply_to=1, review=200
-        ),
+        thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z"),
+        thread_comment(2, login=BOT, created="2026-12-04T20:53:01Z", reply_to=1),
     ]
     replies = [
         {
@@ -1486,7 +1486,6 @@ def test_editing_the_bots_own_comment_is_accepted(gate):
         draft="One finding.\n",
         threads=threads,
         replies=replies,
-        run=review_listing([(100, HEAD), (200, HEAD)]),
     )
 
     assert code == 0, out["errors"]
@@ -1502,9 +1501,7 @@ def test_editing_the_bots_own_comment_is_accepted(gate):
 def test_editing_a_human_comment_is_refused(gate):
     threads = [
         thread_comment(1, login="perlpunk", created="2026-12-03T21:55:28Z"),
-        thread_comment(
-            2, login=BOT, created="2026-12-04T20:53:01Z", reply_to=1, review=200
-        ),
+        thread_comment(2, login=BOT, created="2026-12-04T20:53:01Z", reply_to=1),
     ]
     replies = [{"id": 1, "comment": 1, "body": "Rewrites the reviewer's words."}]
 
@@ -1512,7 +1509,6 @@ def test_editing_a_human_comment_is_refused(gate):
         draft="One finding.\n",
         threads=threads,
         replies=replies,
-        run=review_listing([(200, HEAD)]),
     )
 
     assert code == 1
@@ -1522,14 +1518,13 @@ def test_editing_a_human_comment_is_refused(gate):
 
 
 def test_an_edit_without_a_body_is_refused(gate):
-    threads = [thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z", review=100)]
+    threads = [thread_comment(1, login=BOT, created="2026-12-03T21:55:28Z")]
     replies = [{"id": 1, "comment": 1, "body": "   "}]
 
     code, out = gate(
         draft="One finding.\n",
         threads=threads,
         replies=replies,
-        run=review_listing([(100, HEAD)]),
     )
 
     assert code == 1
@@ -1633,7 +1628,26 @@ def test_an_approval_on_the_head_leaves_no_blocking_list(gate):
     code, out = gate(draft="", threads=threads, view=pr_view(reviews=reviews))
 
     assert code == 0, out["errors"]
-    assert "blocking:" not in out["body"]
+    assert out["body"] == ""
+
+
+def test_an_approval_that_lifts_a_block_lists_no_open_point(gate):
+    threads = [comment(7, "The fetch_data point.", path="t/01-foo.t", line=3)]
+    reviews = [
+        {
+            "author": {"login": BOT},
+            "state": "CHANGES_REQUESTED",
+            "commit": {"oid": HEAD},
+            "submittedAt": "2026-12-01T00:00:00Z",
+        }
+    ]
+
+    code, out = gate(
+        draft="", threads=threads, event="APPROVE", view=pr_view(reviews=reviews)
+    )
+
+    assert code == 0, out["errors"]
+    assert out["body"] == ""
 
 
 def test_an_open_point_stays_listed_without_an_approval_on_the_head(gate):

@@ -241,7 +241,6 @@ class Pull:
         }
         self.rollup = self.data.get("statusCheckRollup") or []
         self._ci = None
-        self._review_commits = None
 
     def bot_verdict(self, bot):
         """Return the state of the bot's latest decisive review on the head, empty when it has none."""
@@ -257,28 +256,6 @@ class Pull:
         if (latest.get("commit") or {}).get("oid") != self.head:
             return ""
         return latest.get("state") or ""
-
-    def review_commits(self):
-        """Map the numeric review id to the commit that review judged, read once.
-
-        A thread comment names its review only by that number, so this is what lets the gate tell
-        whether the bot already had its say on the head the reply would be posted at.
-        """
-        if self._review_commits is not None:
-            return self._review_commits
-        res = run(
-            [
-                gh_bin(),
-                "api",
-                "--paginate",
-                f"repos/{self.repo}/pulls/{self.pr}/reviews?per_page=100",
-                "--jq",
-                r'.[] | "\(.id)\t\(.commit_id)"',
-            ]
-        )
-        rows = [line.split("\t") for line in res.stdout.splitlines() if "\t" in line]
-        self._review_commits = {int(row[0]): row[1] for row in rows if row[0].isdigit()}
-        return self._review_commits
 
     def checks(self):
         out = []
@@ -484,9 +461,18 @@ def created(comment):
     return comment.get("created_at") or ""
 
 
+# How a reply that closes the bot's point begins.
+CLOSINGS = ("Fixed in ", "Retracted")
+
+
+def closes(comment):
+    """Return whether the bot closed its own point: the head fixed it or the point was wrong."""
+    return bool(comment.get("fixed") or comment.get("withdrawn"))
+
+
 def still_open(threads, bot):
     """Bot root comments whose thread carries no human reply after the bot's last word, minus the
-    threads somebody resolved or the bot withdrew: a resolve or a withdrawal closes the point."""
+    threads somebody resolved or the bot closed: a resolve, a fix or a withdrawal closes the point."""
     replies = {}
     for c in threads:
         if c.get("in_reply_to_id"):
@@ -497,7 +483,7 @@ def still_open(threads, bot):
             root.get("in_reply_to_id")
             or login(root) != bot
             or root.get("resolved")
-            or root.get("withdrawn")
+            or closes(root)
         ):
             continue
         thread = sorted([root] + replies.get(root.get("id"), []), key=created)
@@ -515,12 +501,12 @@ def thread_map(threads):
     return {root: sorted(items, key=created) for root, items in groups.items()}
 
 
-def redundant_replies(threads, replies, stamps, bot, head):
+def redundant_replies(threads, replies, bot):
     """Return the replies that would add a second bot comment on an unchanged thread.
 
-    A thread carries one bot comment per head: the bot's earlier comment already states the finding at
-    that commit, so a second one is noise unless a human wrote after it. Only then is there something
-    to answer; otherwise the earlier comment is edited in place.
+    The bot's earlier comment already states the finding and the review of a new head lists what is
+    still open, so a second comment is noise unless a human wrote after it or it closes a point the
+    bot has not closed yet; otherwise the earlier comment is edited in place.
     """
     groups = thread_map(threads)
     out = []
@@ -529,12 +515,12 @@ def redundant_replies(threads, replies, stamps, bot, head):
             continue
         thread = groups.get(reply.get("id"), [])
         own = [c for c in thread if login(c) == bot]
-        if not own or not any(
-            stamps.get(c.get("pull_request_review_id")) == head for c in own
-        ):
+        if not own:
             continue
         last = max(own, key=created)
         if any(login(c) != bot and created(c) > created(last) for c in thread):
+            continue
+        if closes(reply) and not (last.get("body") or "").startswith(CLOSINGS):
             continue
         out.append(reply)
     return out
@@ -626,18 +612,18 @@ def comment_link(comment, repo, pr):
     )
 
 
-def open_points_block(threads, bot, repo, pr, approved=False, withdrawn=()):
+def open_points_block(threads, bot, repo, pr, approved=False, closed=()):
     """Return the bot's unanswered points as one permalink bullet each, so the author lands in the
     thread instead of searching for a path or a paraphrase of the discussion.
 
-    An approval on the head means nothing of the bot's own is open, so a thread it withdrew (it can
-    answer but not resolve it) is history, not a blocking point.
+    An approval means nothing of the bot's own is open, so a thread it closed (it can answer but not
+    resolve it) is history, not a blocking point.
     """
     if not threads or approved:
         return ""
     bullets = []
     for root in still_open(threads, bot):
-        if root.get("id") in withdrawn:
+        if root.get("id") in closed:
             continue
         path = root.get("path") or "the diff"
         line = root.get("line") or root.get("original_line")
@@ -1122,15 +1108,16 @@ def main():
     open_ids = {c.get("id") for c in open_roots}
     human_ids = {c.get("id") for c in human_roots}
     answerable_ids = open_ids | human_ids | {c.get("id") for c in answered_roots}
-    withdrawn_ids = {
-        r.get("id") for r in replies if not r.get("comment") and r.get("withdrawn")
-    }
-    open_roots = [c for c in open_roots if c.get("id") not in withdrawn_ids]
+    closed_ids = {r.get("id") for r in replies if not r.get("comment") and closes(r)}
+    open_roots = [c for c in open_roots if c.get("id") not in closed_ids]
     open_ids = {c.get("id") for c in open_roots}
     threaded = {
         (c.get("path"), c.get("line") or c.get("original_line")): c
         for c in threads
-        if not c.get("in_reply_to_id") and login(c) == bot
+        if not c.get("in_reply_to_id")
+        and login(c) == bot
+        and not closes(c)
+        and c.get("id") not in closed_ids
     }
 
     for c in inline:
@@ -1155,16 +1142,20 @@ def main():
             continue
         if (path, line) in threaded:
             errors.append(
-                f"inline comment repeats the bot's thread at {path}:{line}: reply in it"
+                f"inline comment repeats the bot's thread at {path}:{line}: edit it there, answer a "
+                "human there, or close it as fixed or withdrawn when this is another point"
             )
 
-    one_liner = compose_one_liner(
-        round_text, len(open_roots), last_review_date(pull, bot)
+    # A COMMENT leaves the bot's live approval standing, so it lists nothing as blocking either.
+    approved = args.event == "APPROVE" or (
+        bool(bot) and pull.bot_verdict(bot) == "APPROVED"
     )
-    approved = bool(bot) and pull.bot_verdict(bot) == "APPROVED"
+    one_liner = compose_one_liner(
+        round_text, 0 if approved else len(open_roots), last_review_date(pull, bot)
+    )
     open_points = (
         open_points_block(
-            threads, bot, args.repo, args.pr, approved=approved, withdrawn=withdrawn_ids
+            threads, bot, args.repo, args.pr, approved=approved, closed=closed_ids
         )
         if bot
         else ""
@@ -1188,17 +1179,23 @@ def main():
             errors.append(
                 f"reply {rid} carries an unexpanded shell variable: {body[:60]}"
             )
-        elif rid in human_ids and not re.search(r"\b[0-9a-f]{7,40}\b", body):
-            errors.append(f"human thread reply {rid} names no commit")
-    repeats = (
-        redundant_replies(threads, replies, pull.review_commits(), bot, pull.head)
-        if bot
-        else []
-    )
+        elif (rid in human_ids or r.get("fixed")) and not re.search(
+            r"\b[0-9a-f]{7,40}\b", body
+        ):
+            errors.append(f"reply {rid} names no commit")
+        elif closes(r) and not body.startswith(
+            "Retracted" if r.get("withdrawn") else f"Fixed in {r['fixed']}"
+        ):
+            errors.append(
+                f"reply {rid} closes its point: begin its body with 'Fixed in <sha>' and the sha of "
+                "its 'fixed' field, or with 'Retracted' when it is withdrawn"
+            )
+    repeats = redundant_replies(threads, replies, bot) if bot else []
     for r in repeats:
         errors.append(
-            f"reply in thread {r.get('id')} repeats the bot's own comment at {pull.head[:8]}: "
-            "no human answered it, so edit that comment instead of adding one"
+            f"reply in thread {r.get('id')} repeats the bot's own comment: no human "
+            "answered it and it closes nothing new, so edit that comment instead of adding one, or "
+            "mark the root comment in threads.json when the bot closed the point before"
         )
     edits, edit_errors = accepted_edits(threads, replies, bot) if bot else ([], [])
     errors.extend(edit_errors)

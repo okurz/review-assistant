@@ -2093,8 +2093,9 @@ def abstain_holds(facts: PrFacts, login: str, skip: str) -> bool:
 def reply_args(cand: Candidate, reply: dict[str, Any]) -> list[str]:
     """Return the API call that answers one open thread, or edits the bot's own comment in it.
 
-    A thread the bot already had the last word on at this head gets no second comment: the earlier
-    one states the finding, so the run edits it in place instead of notifying everyone again.
+    A thread the bot already had the last word on gets no second comment unless it closes the point:
+    the earlier one states the finding, so the run edits it in place instead of notifying everyone
+    again.
     """
     if reply.get("comment"):
         return [
