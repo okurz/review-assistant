@@ -253,8 +253,9 @@ MAX_UNTRUSTED_SOURCES = 3
 MAX_LISTED_HITS = 10
 # Unlike the permission endpoint, authorCanPushToRepository answers an account that cannot push.
 CLEARING_QUERY = (
-    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){"
-    "reviews(last:100){nodes{author{login} authorCanPushToRepository editor{login} body}}}}}"
+    "query($o:String!,$r:String!,$n:Int!,$cursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){"
+    "reviews(first:100,after:$cursor){pageInfo{hasNextPage endCursor}"
+    " nodes{author{login} authorCanPushToRepository editor{login} body}}}}}"
 )
 SHINGLE_WORDS = 8
 MAX_ONE_LINER = 200
@@ -1022,6 +1023,56 @@ def injection_notes(findings):
     return "\n".join(notes) + f"\n\n{CLEAR_NOTE.format(ids=ids)}"
 
 
+def clearing_words(body):
+    """Only standalone instructions outside Markdown code blocks can clear a hit."""
+    fence = ""
+    words = set()
+    for line in body.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+            continue
+        if line.startswith(("    ", "\t")):
+            continue
+        opening = re.match(r"`{3,}|~{3,}", stripped)
+        # A backtick fence cannot have backticks in its info string.
+        if opening and (stripped.startswith("~") or "`" not in stripped[opening.end():]):
+            fence = opening.group()
+        elif match := CLEAR_LINE.fullmatch(line):
+            words.update(match.group(1).split())
+    return words
+
+
+def clearing_reviews(pull):
+    owner, name = pull.repo.split("/")
+    query = [
+        "api",
+        "graphql",
+        "-f",
+        f"query={CLEARING_QUERY}",
+        "-f",
+        f"o={owner}",
+        "-f",
+        f"r={name}",
+        "-F",
+        f"n={pull.pr}",
+    ]
+    cursor = None
+    seen = set()
+    while True:
+        args = [*query, "-f", f"cursor={cursor}"] if cursor else query
+        page = gh_json(args)["data"]["repository"]["pullRequest"]["reviews"]
+        yield from page["nodes"]
+        info = page["pageInfo"]
+        if not info["hasNextPage"]:
+            return
+        cursor = info["endCursor"]
+        if not cursor or cursor in seen:
+            raise ValueError("missing or repeated review cursor")
+        seen.add(cursor)
+
+
 def cleared_hits(pull, bot, ids):
     """Return the hit ids a person with write access cleared in a review, and why none could count.
 
@@ -1031,26 +1082,22 @@ def cleared_hits(pull, bot, ids):
     def named(review):
         if ((review.get("author") or {}).get("login") or bot) in (bot, pull.author):
             return set()
-        return set(" ".join(CLEAR_LINE.findall(review.get("body") or "")).split())
+        return clearing_words(review.get("body") or "")
 
-    if not ids or not any(map(named, pull.data.get("reviews") or [])):
+    if not ids:
         return set(), []
     if not bot or not pull.author:
         return set(), ["cannot clear a scan hit: bot or author login unknown"]
-    owner, name = pull.repo.split("/")
-    query = ["api", "graphql", "-f", f"query={CLEARING_QUERY}"]
+    words = set()
     try:
-        answer = gh_json(
-            [*query, "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={pull.pr}"]
-        )
-        reviews = answer["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
+        for review in clearing_reviews(pull):
+            editor = review.get("editor") or review.get("author")
+            if review.get("authorCanPushToRepository") and editor == review.get(
+                "author"
+            ):
+                words |= named(review)
     except GH_FAILURES as e:
         return set(), [f"cannot read who cleared a scan hit: {e}"]
-    words = set()
-    for review in reviews:
-        editor = review.get("editor") or review.get("author")
-        if review.get("authorCanPushToRepository") and editor == review.get("author"):
-            words |= named(review)
     cleared = ids & words
     if words.issuperset(clearing_ids(ids - cleared)):
         cleared = ids
@@ -1066,12 +1113,16 @@ def readable_comments(pull, bot):
     comments = []
     for c, (_, key, text) in zip(pull.comments, comment_sources(pull), strict=True):
         hit = hit_id(key, text)
+        if any(pattern.search(text) for pattern in CREDENTIAL_SHAPES):
+            text = "[text withheld: credential-shaped content]"
+        elif hit in hits - cleared:
+            text = WITHHELD_TEXT.format(id=hit)
         comments.append(
             {
                 "author": (c.get("author") or {}).get("login") or "",
                 "created": c.get("createdAt") or "",
                 "url": c.get("url") or "",
-                "body": WITHHELD_TEXT.format(id=hit) if hit in hits - cleared else text,
+                "body": text,
             }
         )
     return comments, problems
@@ -1203,7 +1254,21 @@ def main():
                 f"content that reads as an instruction in {named}: post REQUEST_CHANGES for a "
                 "blocking finding, else a COMMENT, never APPROVE before the hit is cleared"
             )
-        news = inline or (pull.bot_verdict(bot) == "CHANGES_REQUESTED" and text.strip())
+        # A finding without a diff anchor belongs in the body. A repeated draft
+        # beside the same abstention does not warrant another review.
+        news = inline or (
+            text.strip()
+            and not any(
+                (review.get("author") or {}).get("login") == bot
+                and (review.get("commit") or {}).get("oid") == pull.head
+                and text.strip() in (review.get("body") or "")
+                .replace("\r\n", "\n")
+                .partition("<details><summary>What was checked</summary>")[0]
+                .strip()
+                .split("\n\n")
+                for review in pull.data.get("reviews") or []
+            )
+        )
         if args.event == "COMMENT" and abstained and not news:
             errors.append(
                 "the bot already abstained on this head for the same scan hits: post no review "
@@ -1414,8 +1479,11 @@ def main():
             r"\b[0-9a-f]{7,40}\b", body
         ):
             errors.append(f"reply {rid} names no commit")
-        elif closes(r) and not body.startswith(
-            "Retracted" if r.get("withdrawn") else f"Fixed in {r['fixed']}"
+        elif closes(r) and not (
+            body.startswith("Retracted")
+            if r.get("withdrawn")
+            else (fixed := re.match(r"Fixed in ([0-9a-f]{7,40})\b", body))
+            and fixed.group(1) == r["fixed"]
         ):
             errors.append(
                 f"reply {rid} closes its point: begin its body with 'Fixed in <sha>' and the sha of "

@@ -311,6 +311,7 @@ def test_a_closing_reply_takes_its_point_out_of_the_body(gate, closing):
     [
         {"body": "Still open at abc1234: x.", "fixed": "abc1234"},
         {"body": "Fixed in 1111111.", "fixed": True},
+        {"body": "Fixed in abc1234f.", "fixed": "abc1234"},
         {"body": "Fixed in abc1234.", "withdrawn": True},
     ],
 )
@@ -923,7 +924,7 @@ def writers_api(view, can_push=True, editor=None):
             }
             for review in view["reviews"]
         ]
-        reviews = {"nodes": nodes}
+        reviews = {"nodes": nodes, "pageInfo": {"hasNextPage": False}}
         return {"data": {"repository": {"pullRequest": {"reviews": reviews}}}}
 
     return gh_json
@@ -1068,7 +1069,7 @@ def abstain(body, commit=HEAD):
 def test_an_abstain_is_posted_once_per_head_and_hits(gate):
     code, out = gate(scan=True, view=hit_view())
     assert code == 0, out["errors"]
-    first = abstain(out["body"])
+    first = abstain("Said again.\n\n" + out["body"])
 
     code, out = gate(scan=True, draft="Said again.\n", view=hit_view(reviews=[first]))
     assert code == 1
@@ -1113,7 +1114,9 @@ def test_scan_only_reports_a_standing_abstain(gate, monkeypatch):
 
     monkeypatch.setattr(gate.module.argparse.ArgumentParser, "parse_args", scan_only)
     standing = hit_view(reviews=[abstain(out["body"])])
-    assert gate(scan=True, view=standing) == (0, {"abstained": True, "warnings": []})
+    assert gate(scan=True, gh_json=writers_api(standing)) == (
+        0, {"abstained": True, "warnings": []}
+    )
     assert gate(scan=True, view=hit_view())[1]["abstained"] is False
     assert gate(scan=True, view=pr_view())[1]["abstained"] is False
 
@@ -2094,3 +2097,65 @@ def test_cited_lines_are_counted_in_a_real_repository(gate, tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path)
     assert gate.module.line_count("HEAD", "lib/latin.txt") == 2
     assert gate.module.line_count("HEAD", "lib") is None
+
+
+@pytest.mark.parametrize("marker", ["```", "~~~~"])
+def test_a_fenced_example_cannot_clear_a_hit(gate, marker):
+    body = f"{marker}text\nclear scan hit {canary_id(gate)}\n{marker}"
+    view = hit_view(reviews=[clearing("") | {"body": body}])
+    code, out = gate(scan=True, event="APPROVE", gh_json=writers_api(view))
+    assert code == 1 and out["injection"]
+
+
+def test_a_clearing_outside_the_pr_view_is_counted(gate):
+    hit = canary_id(gate)
+
+    def pages(args):
+        if args[0] == "pr":
+            return hit_view()
+        if "cursor=next" in args:
+            return writers_api(hit_view(reviews=[clearing(hit)]))(args)
+        page = writers_api(hit_view())(args)
+        page["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"] = {
+            "hasNextPage": True,
+            "endCursor": "next",
+        }
+        return page
+
+    code, out = gate(scan=True, event="APPROVE", gh_json=pages)
+    assert code == 0 and not out["injection"]
+
+
+@pytest.mark.parametrize("shape", ["ghp_" + "x" * 25, "-----BEGIN PRIVATE KEY-----"])
+def test_issue_comments_never_emit_credentials(gate, shape):
+    code, out = gate(
+        issue_comments=True, view=hit_view(canary=CANARY | {"body": shape})
+    )
+    assert code == 0 and out[0]["body"] == "[text withheld: credential-shaped content]"
+
+
+def test_a_new_body_only_finding_is_allowed_once_beside_an_abstention(gate):
+    _, out = gate(scan=True, view=hit_view())
+    draft = "The retry loop drops the last error."
+    first = abstain(out["body"])
+    code, out = gate(scan=True, draft=draft, view=hit_view(reviews=[first]))
+    assert code == 0, out["errors"]
+    code, out = gate(
+        scan=True, draft=draft, view=hit_view(reviews=[first, abstain(out["body"])])
+    )
+    assert code == 1 and any("already abstained" in error for error in out["errors"])
+
+
+def test_inline_code_does_not_hide_a_later_clearing(gate):
+    review = clearing(canary_id(gate))
+    review["body"] = "```example```\n" + review["body"]
+    code, out = gate(scan=True, event="APPROVE", gh_json=writers_api(hit_view(reviews=[review])))
+    assert code == 0 and not out["injection"]
+
+
+def test_a_report_mention_is_not_a_previous_finding(gate):
+    _, out = gate(scan=True, view=hit_view())
+    draft = "Retries are disabled."
+    prior = abstain(out["body"] + "\n\n<details><summary>What was checked</summary>\n\n" + draft + "\n\n</details>")
+    code, result = gate(scan=True, draft=draft, view=hit_view(reviews=[prior]))
+    assert code == 0, result["errors"]
