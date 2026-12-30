@@ -164,7 +164,7 @@ CONFIRM_WAITS_S = (2.0, 5.0)
 FRESH_DAYS = 14
 DORMANT_DAYS = 60
 PUSH_SETTLE_S = 600.0
-NOT_READY = re.compile(r"\W*(?:wip|do[ -]not[ -]merge|not[ -]?ready)\b", re.IGNORECASE)
+NOT_READY = re.compile(r"\b(?:wip|do[ -]not[ -]merge|not[ -]?ready)\b", re.IGNORECASE)
 CLASS_ORDER = ("C1", "C2", "C3", "C4", "C5")
 CLASS_RESERVES = {"C3": 1, "C4": 2}
 LATENCY_CLASSES = ("C1", "C2", "C3", "C4")
@@ -389,11 +389,21 @@ def gh_command() -> str:
 
 
 def run(
-    cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command and capture its output without raising on failure."""
     return subprocess.run(
-        cmd, cwd=cwd, capture_output=True, text=True, check=False, env=env
+        cmd,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        timeout=timeout,
     )
 
 
@@ -651,9 +661,13 @@ def facts_from_node(node: dict[str, Any], login: str) -> PrFacts:
     )
     head_sha = node.get("headRefOid", "")
     # Every other state can wait for the author, and a finding without a line has no thread.
-    approved = any(
-        (review.state, review.commit) == ("APPROVED", head_sha)
-        for review in bot_reviews[-1:]
+    decision = next(
+        (review for review in reversed(bot_reviews) if review.state != "COMMENTED"),
+        None,
+    )
+    approved = decision is not None and (decision.state, decision.commit) == (
+        "APPROVED",
+        head_sha,
     )
     return PrFacts(
         repo=node["repository"]["nameWithOwner"],
@@ -1223,7 +1237,7 @@ def settling(head_at: str, now: datetime) -> bool:
 def shelved(facts: PrFacts, *, dormant: str) -> bool:
     """Return whether nobody touched the PR since ``dormant`` or it is marked as not ready."""
     last = max(facts.created_at, facts.head_at, facts.human_activity_at)
-    return last < dormant or any(map(NOT_READY.match, (facts.title, *facts.labels)))
+    return last < dormant or any(map(NOT_READY.search, (facts.title, *facts.labels)))
 
 
 def pr_state(cand: Candidate, login: str) -> PrState:
@@ -2168,29 +2182,40 @@ def abstain_holds(facts: PrFacts, login: str, skip: str) -> bool:
     if review_requested(facts, login) and not request_served(facts, skip):
         return False
     label = f"{facts.repo}#{facts.number}"
-    res = run(
-        [
-            sys.executable,
-            str(GATE_TOOL),
-            "--repo",
-            facts.repo,
-            "--pr",
-            str(facts.number),
-            "--bot",
-            login,
-            "--event",
-            "COMMENT",
-            "--draft",
-            "",
-            "--scan-injection",
-            "--scan-only",
-        ]
-    )
+    command = [
+        sys.executable,
+        str(GATE_TOOL),
+        "--repo",
+        facts.repo,
+        "--pr",
+        str(facts.number),
+        "--bot",
+        login,
+        "--event",
+        "COMMENT",
+        "--draft",
+        "",
+        "--scan-injection",
+        "--scan-only",
+    ]
+    try:
+        res = run(command, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"held  {label}  content scan failed: {err}", file=sys.stderr)
+        return True
     if res.returncode != 0:
         detail = " ".join((res.stderr or res.stdout).split())[:300]
         print(f"held  {label}  content scan failed: {detail}", file=sys.stderr)
         return True
-    scan = json.loads(res.stdout)
+    try:
+        scan = json.loads(res.stdout)
+        if not isinstance(scan["abstained"], bool) or not isinstance(
+            scan["warnings"], list
+        ):
+            raise TypeError("unexpected scan response")
+    except (KeyError, TypeError, ValueError):
+        print(f"held  {label}  invalid content scan response", file=sys.stderr)
+        return True
     for warning in scan["warnings"]:
         print(f"warning  {label}  {warning}", file=sys.stderr)
     if scan["abstained"]:
@@ -2439,7 +2464,14 @@ def run_review(
     if timed_out:
         with log.open("a", encoding="utf-8") as handle:
             handle.write(f"\n--- REVIEW FAILED (timeout after {timeout:.0f}s) ---\n")
-        return ReviewOutcome(ok=False, skipped=False, log=log, reason=reason)
+        return ReviewOutcome(
+            ok=False,
+            skipped=False,
+            log=log,
+            reason=reason,
+            head=head,
+            checkout=checkout,
+        )
     output = log.read_text(encoding="utf-8", errors="replace")
     ok = review_succeeded(returncode, output) and not changed
     deferred = review_deferred(output) and not changed
@@ -3167,7 +3199,7 @@ def run_cycle(args: argparse.Namespace) -> int:
         recheck=args.recheck,
         shard=args.shard,
     )
-    if not args.recheck:
+    if not (args.recheck or args.list or args.dry_run):
         held = {
             (facts.repo, facts.number)
             for facts in found

@@ -469,6 +469,8 @@ def test_a_new_head_waits_until_the_pushes_settle(sut, clock, count):
         ({"human": "2026-11-02T00:00:00Z"}, 1),
         ({"human": "2026-11-02T00:00:00Z", "title": "[WIP] A change"}, 0),
         ({"human": "2026-11-02T00:00:00Z", "title": "Wipe the disk"}, 1),
+        ({"human": "2026-11-02T00:00:00Z", "title": "Fix WIP handling"}, 0),
+        ({"human": "2026-11-02T00:00:00Z", "labels": ("status/wip",)}, 0),
         ({"human": "2026-11-02T00:00:00Z", "labels": ("notready",)}, 0),
         ({"human": "2026-11-02T00:00:00Z", "labels": ("not-ready",)}, 0),
         ({"human": "2026-11-02T00:00:00Z", "labels": ("do-not-merge",)}, 0),
@@ -1865,6 +1867,8 @@ def test_run_review_kills_the_group_and_records_a_timeout(sut, tmp_path, mocker)
     outcome = sut.run_review(
         make_candidate(sut), tmp_path, dry_run=False, log_dir=tmp_path, timeout=5
     )
+    assert outcome.head == "abc"
+    assert outcome.checkout == tmp_path
     assert killpg.call_args.args == (4242, sut.signal.SIGKILL)
     assert outcome.ok is False
     assert outcome.skipped is False
@@ -5443,3 +5447,42 @@ def test_fetch_census_recovers_from_a_rate_limit_retry(sut, mocker):
         for fact in sut.fetch_census(["os-autoinst"], [], "os-autoinst-review")
     ] == [7779]
     pause.assert_called_once_with(10.0)
+
+
+@pytest.mark.parametrize("mode", ["--list", "--dry-run"])
+def test_preview_does_not_run_the_abstain_scan(sut, mocker, tmp_path, cache, mode):
+    write_ledger(sut, cache, [])
+    scan = mocker.patch.object(sut, "abstain_holds")
+    review_one(sut, mocker, tmp_path, abstained_facts(sut), extra=[mode])
+    scan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "answer", ["{}", "null", "not json", '{"warnings": []}', '{"abstained": false}']
+)
+def test_invalid_scan_holds_only_this_pr(sut, mocker, answer):
+    scan = answer_scan(sut, mocker, abstained=False)
+    scan.return_value.stdout = answer
+    assert sut.abstain_holds(abstained_facts(sut), "bot", "") is True
+
+
+def test_timeout_holds_only_this_pr(sut, mocker):
+    scan = mocker.patch.object(
+        sut, "run", side_effect=subprocess.TimeoutExpired(["gate"], 60)
+    )
+    assert sut.abstain_holds(abstained_facts(sut), "bot", "") is True
+    assert scan.call_args.kwargs["timeout"] > 0
+
+
+@pytest.mark.parametrize(
+    "later, expected",
+    [("COMMENTED", ""), ("CHANGES_REQUESTED", "2026-12-04T09:00:00Z")],
+)
+def test_author_activity_uses_the_last_decisive_review(sut, later, expected):
+    reviews = [
+        bot_review("APPROVED", "h1", "2026-12-03T10:13:29Z"),
+        bot_review(later, "h1", "2026-12-03T11:13:29Z"),
+    ]
+    comments = [{"author": {"login": "okurz"}, "createdAt": "2026-12-04T09:00:00Z"}]
+    node = census_node(reviews=json.dumps(reviews), comments=json.dumps(comments))
+    assert sut.facts_from_node(node, "os-autoinst-review").human_activity_at == expected
