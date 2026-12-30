@@ -19,7 +19,7 @@ reference implementation, not a copy of another checkout.
 | `review-quality` | host-versus-sandbox quality comparison |
 | `commands/review-as-bot.md` | the command: triage, findings, verdict, replies, submission |
 | `commands/review-as-bot-batch.md` | the batch entry point: one isolated session per PR |
-| `tools/verify-review-claims.py` | the claim gate: composes the body, checks evidence, threads and the verdict |
+| `tools/verify-review-claims.py` | the claim gate: composes the body, checks evidence, threads and the verdict, prints the issue comments for the session |
 | `review-checklist.md` | the checklist the command reads as the basis of every review |
 | `review-elevated-risk.md` | the mandatory items when the head's CI is not green |
 | `tests/` | tests for the driver, the sandbox, the quality run and the gate |

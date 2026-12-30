@@ -6,7 +6,7 @@ ARG AGENT_SKILLS_SHA=3851adcf4df43c5ca22c2806c9d3ecacb4dae5f9
 ARG PI_VERSION=1.10.0
 
 RUN zypper --non-interactive install --no-recommends \
-        bash bubblewrap ca-certificates coreutils git gh jq nodejs npm procps python3 util-linux \
+        bash bubblewrap ca-certificates coreutils git gh jq nodejs npm procps python3 python3-PyYAML util-linux \
     && npm install --global "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && npm cache clean --force \
     && zypper clean --all

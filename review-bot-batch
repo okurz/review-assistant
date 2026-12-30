@@ -7,17 +7,23 @@ review does not cover, C2 human activity after a verdict on the current head, C3
 fresh, C4 never reviewed and stale, C5 nothing owed but asked for with ``--recheck`` or an
 explicit review request from the bot. A cycle fills its slots by class with reserved slots for
 C3/C4 so no class starves, and appends the wait
-per PR to ``<cache>/waits.csv``. Drafts without a review request from the bot, bot-authored PRs and
+per PR to ``<cache>/waits.csv``. A head waits ``PUSH_SETTLE_S`` after its last commit, so a series
+of pushes costs one review. A comment of the PR author outside a review thread makes no C2 while the
+bot approves the head. C4 leaves out a PR without a commit or a human comment for ``DORMANT_DAYS`` and one
+whose title or label says it is not ready, unless the bot was asked for a review.
+Drafts without a review request from the bot, bot-authored PRs and
 heads the bot already covered are dropped; a draft someone asked the bot to review is eligible,
 because the request is the opt-in and GitHub clears it when the bot submits its review. A review
 request from the bot also overrides the skip ledger for that head and yields a C5 obligation when
-no C1-C4 class applies, so the request always produces a session.
+no C1-C4 class applies, so the request always produces a session. A skip recorded after the PR was
+last updated is the answer to the request, so it holds until something changes.
 ``--only-blocked`` narrows the batch to the PRs the bot still blocks. One review
 session runs serially in the matching local checkout; a PR the bot still blocks on this head is told
 so with ``--block-live``: it approves a point that is resolved or withdrawn and comments only on one
 that still blocks, so no second block is stacked. A new head gets a full verdict. The bot never
 dismisses its earlier blocks, so the newer verdict is what supersedes them; a withdrawal that stays a
-comment does not exist for the forge. A session that finds nothing new posts
+comment does not exist for the forge. The host posts nothing when the head moved or the PR was closed
+during the session. A session that finds nothing new posts
 no review and ends with ``--- REVIEW SKIPPED``; its head is recorded in ``<cache>/skipped.json``
 so a later cycle does not ask again, unless the PR carries a review request from the bot, which
 also gets ``--requested`` in the session so it posts its own independent verdict. A skip is
@@ -29,7 +35,9 @@ the head's workflow runs before starting a session, so pending CI costs no sessi
 ``HELD_RETRY_S`` (1800 s); after ``DEFER_PARK_AFTER`` held-run deferrals the PR is parked in the
 skip ledger, because a CI that never ran will not run by waiting. A review that resolves to
 ``APPROVE`` may release the held run of a first-time contributor in an allowlisted repository
-(``APPROVAL_REPOS``) and re-read the CI after.
+(``APPROVAL_REPOS``) and re-read the CI after. An abstain the bot posted because of a content
+scan hit covers its head until the head, the uncleared hits or a clearing review change: the claim
+gate is asked before a session is spent, and only a new review request runs one in between.
 The runner defaults to ``pi --no-mcp -p "/review-as-bot <url> --post"``; ``--runner opencode`` uses
 ``opencode run --command review-as-bot`` instead. The nested runner gets an allowlisted environment
 instead of the caller's. GitHub calls use ``gh-as-bot`` locally; setting ``REVIEW_BOT_GH=gh`` makes
@@ -61,7 +69,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -109,7 +117,7 @@ DEFAULT_INTERVAL = 300.0
 CENSUS_CACHE = "census.json"
 CENSUS_CACHE_LOCK = "census.lock"
 CENSUS_FAILURE = "census.failure"
-CENSUS_CACHE_VERSION = 1
+CENSUS_CACHE_VERSION = 2
 CENSUS_CACHE_TTL_S = 300.0
 CENSUS_CACHE_STALE_S = 1800.0
 TRANSIENT_WAITS_S = (2.0, 5.0, 10.0)
@@ -154,6 +162,9 @@ MAX_CHANGED_LINES = 20_000
 CONFIRM_ATTEMPTS = 3
 CONFIRM_WAITS_S = (2.0, 5.0)
 FRESH_DAYS = 14
+DORMANT_DAYS = 60
+PUSH_SETTLE_S = 600.0
+NOT_READY = re.compile(r"\b(?:wip|do[ -]not[ -]merge|not[ -]?ready)\b", re.IGNORECASE)
 CLASS_ORDER = ("C1", "C2", "C3", "C4", "C5")
 CLASS_RESERVES = {"C3": 1, "C4": 2}
 LATENCY_CLASSES = ("C1", "C2", "C3", "C4")
@@ -171,6 +182,7 @@ CENSUS_QUERY = """query($q: String!, $cursor: String) {
       commits(last: 1) { nodes { commit { committedDate } } }
       reviews(last: 100) { nodes { author { login } state submittedAt commit { oid } } }
       comments(last: 30) { nodes { author { login } createdAt } }
+      labels(first: 20) { nodes { name } }
       reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
     } }
   }
@@ -212,6 +224,7 @@ class PrState:
     latest_state: str = ""
     latest_commit: str = ""
     review_count: int = 0
+    is_open: bool = True
 
 
 @dataclass(frozen=True)
@@ -243,6 +256,7 @@ class PrFacts:
     additions: int = 0
     deletions: int = 0
     author_association: str = ""
+    labels: tuple[str, ...] = ()
 
     @property
     def changed_lines(self) -> int:
@@ -279,6 +293,9 @@ class ReviewOutcome:
     reason: str = ""
     withheld: bool = False
     deferred: bool = False
+    replied: bool = False
+    head: str = ""
+    checkout: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -289,7 +306,6 @@ class Handover:
     event: str
     body: str
     inline: tuple[dict[str, Any], ...]
-    replies: tuple[dict[str, Any], ...]
 
 
 @dataclass(frozen=True)
@@ -373,11 +389,21 @@ def gh_command() -> str:
 
 
 def run(
-    cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command and capture its output without raising on failure."""
     return subprocess.run(
-        cmd, cwd=cwd, capture_output=True, text=True, check=False, env=env
+        cmd,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        timeout=timeout,
     )
 
 
@@ -595,17 +621,21 @@ def review_request_logins(node: dict[str, Any]) -> tuple[str, ...]:
     return tuple(login for login in logins if login)
 
 
-def latest_human_activity(node: dict[str, Any], login: str) -> str:
+def latest_human_activity(
+    node: dict[str, Any], login: str, *, comments_without: str = ""
+) -> str:
     """Return the newest stamp of a review or comment written by someone other than the bot.
 
     The bot's own review comments and replies move the PR's ``updatedAt`` without anybody having
     answered, so the obligation is derived from the timeline entries that carry an author instead.
+    PR comments of ``comments_without`` do not count; an answer in a review thread is a review.
     """
+    ignored = {"reviews": {login}, "comments": {login, comments_without}}
     stamps = [
         item.get(field) or ""
         for kind, field in (("reviews", "submittedAt"), ("comments", "createdAt"))
         for item in (node.get(kind) or {}).get("nodes") or []
-        if (item.get("author") or {}).get("login") != login
+        if (item.get("author") or {}).get("login") not in ignored[kind]
     ]
     return max((stamp for stamp in stamps if stamp), default="")
 
@@ -620,6 +650,25 @@ def facts_from_node(node: dict[str, Any], login: str) -> PrFacts:
     logins = [(review.get("author") or {}).get("login", "") for review in reviews]
     author = (node.get("author") or {}).get("login", "")
     head = ((node.get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}
+    bot_reviews = tuple(
+        BotReview(
+            state=review["state"],
+            commit=(review.get("commit") or {}).get("oid", ""),
+            submitted_at=review.get("submittedAt", ""),
+        )
+        for review, who in zip(reviews, logins, strict=True)
+        if who == login
+    )
+    head_sha = node.get("headRefOid", "")
+    # Every other state can wait for the author, and a finding without a line has no thread.
+    decision = next(
+        (review for review in reversed(bot_reviews) if review.state != "COMMENTED"),
+        None,
+    )
+    approved = decision is not None and (decision.state, decision.commit) == (
+        "APPROVED",
+        head_sha,
+    )
     return PrFacts(
         repo=node["repository"]["nameWithOwner"],
         number=int(node["number"]),
@@ -627,20 +676,14 @@ def facts_from_node(node: dict[str, Any], login: str) -> PrFacts:
         author=author,
         created_at=node.get("createdAt", ""),
         updated_at=node.get("updatedAt", ""),
-        head=node.get("headRefOid", ""),
+        head=head_sha,
         head_at=head.get("committedDate", ""),
         is_draft=bool(node.get("isDraft")),
         requested_reviewers=review_request_logins(node),
-        bot_reviews=tuple(
-            BotReview(
-                state=review["state"],
-                commit=(review.get("commit") or {}).get("oid", ""),
-                submitted_at=review.get("submittedAt", ""),
-            )
-            for review, who in zip(reviews, logins, strict=True)
-            if who == login
+        bot_reviews=bot_reviews,
+        human_activity_at=latest_human_activity(
+            node, login, comments_without=author if approved else ""
         ),
-        human_activity_at=latest_human_activity(node, login),
         human_reviewers=len(
             {
                 who
@@ -651,6 +694,9 @@ def facts_from_node(node: dict[str, Any], login: str) -> PrFacts:
         additions=int(node.get("additions") or 0),
         deletions=int(node.get("deletions") or 0),
         author_association=node.get("authorAssociation") or "",
+        labels=tuple(
+            label["name"] for label in (node.get("labels") or {}).get("nodes") or []
+        ),
     )
 
 
@@ -769,6 +815,7 @@ def facts_record(facts: PrFacts) -> dict[str, Any]:
         "additions": facts.additions,
         "deletions": facts.deletions,
         "author_association": facts.author_association,
+        "labels": list(facts.labels),
     }
 
 
@@ -794,6 +841,7 @@ def parse_facts_record(record: Any) -> PrFacts:
         "additions",
         "deletions",
         "author_association",
+        "labels",
     )
     missing = [key for key in required if key not in record]
     if missing:
@@ -814,6 +862,12 @@ def parse_facts_record(record: Any) -> PrFacts:
         isinstance(item, str) for item in reviewers
     ):
         msg = "census cache record has invalid requested_reviewers"
+        raise ValueError(msg)
+    labels = record["labels"]
+    if not isinstance(labels, list) or not all(
+        isinstance(item, str) for item in labels
+    ):
+        msg = "census cache record has invalid labels"
         raise ValueError(msg)
     if not isinstance(reviews, list) or not all(
         isinstance(item, dict) for item in reviews
@@ -877,6 +931,7 @@ def parse_facts_record(record: Any) -> PrFacts:
             additions=record["additions"],
             deletions=record["deletions"],
             author_association=record["author_association"],
+            labels=tuple(labels),
         )
     except (KeyError, TypeError, ValueError) as err:
         msg = f"census cache record is malformed: {err}"
@@ -1157,7 +1212,7 @@ def obligation(facts: PrFacts, *, cutoff: str) -> tuple[str, str] | None:
     """
     decisive = [review for review in facts.bot_reviews if review.state != "COMMENTED"]
     if decisive and decisive[-1].commit != facts.head:
-        return "C1", facts.head_at
+        return "C1", facts.head_at or facts.updated_at
     if (
         facts.state.reviewed_on_head
         and facts.bot_reviews
@@ -1165,14 +1220,28 @@ def obligation(facts: PrFacts, *, cutoff: str) -> tuple[str, str] | None:
     ):
         return "C2", facts.bot_reviews[-1].submitted_at
     if facts.bot_reviews and not facts.state.reviewed_on_head:
-        return "C1", facts.head_at
+        return "C1", facts.head_at or facts.updated_at
     if facts.bot_reviews:
         return None
     return ("C3" if facts.created_at >= cutoff else "C4"), facts.created_at
 
 
+def settling(head_at: str, now: datetime) -> bool:
+    """Return whether the head is so new that its author may still be pushing."""
+    if not head_at:
+        return False
+    age = (now - parse_stamp(head_at)).total_seconds()
+    return 0 <= age < PUSH_SETTLE_S
+
+
+def shelved(facts: PrFacts, *, dormant: str) -> bool:
+    """Return whether nobody touched the PR since ``dormant`` or it is marked as not ready."""
+    last = max(facts.created_at, facts.head_at, facts.human_activity_at)
+    return last < dormant or any(map(NOT_READY.search, (facts.title, *facts.labels)))
+
+
 def pr_state(cand: Candidate, login: str) -> PrState:
-    """Read the head sha and the bot's reviews of one PR."""
+    """Read the head sha, whether the PR is open and the bot's reviews of one PR."""
     view = gh_read(
         [
             "pr",
@@ -1181,16 +1250,16 @@ def pr_state(cand: Candidate, login: str) -> PrState:
             "-R",
             cand.repo,
             "--json",
-            "headRefOid",
+            "headRefOid,state",
             "--jq",
-            ".headRefOid",
+            '.headRefOid + " " + .state',
         ],
         resource="graphql",
     )
     if view.returncode != 0:
         msg = f"cannot read head of {cand.repo}#{cand.number}: {view.stderr.strip()}"
         raise RuntimeError(msg)
-    head = view.stdout.strip()
+    head, _, status = view.stdout.strip().partition(" ")
     reviews = gh_read(
         [
             "api",
@@ -1209,9 +1278,10 @@ def pr_state(cand: Candidate, login: str) -> PrState:
         for entry in entries
         if len(entry) == REVIEW_ENTRY_FIELDS and entry[1] in REVIEW_STATES
     ]
-    return state_from_reviews(
+    state = state_from_reviews(
         head, [(state, commit) for user, state, commit in entries if user == login]
     )
+    return replace(state, is_open=status == "OPEN")
 
 
 PENDING_RUN_STATES = frozenset(
@@ -1260,14 +1330,18 @@ def skip_key(repo: str, number: int) -> str:
     return f"{repo}#{number}"
 
 
+# Marks a skip of a session that knew of the review request; any other skip does not answer one.
+REQUEST_MARK = "@requested"
+
+
 def skip_record(value: str) -> tuple[str, str]:
     """Return the head and the recording stamp of one skip ledger value.
 
     A value without a stamp predates the stamp, so there is no moment to compare human activity with:
     such a record parks nothing, and the head is owed again if anything about it changed.
     """
-    head, _, stamp = value.partition("@")
-    return head, stamp
+    head, _, rest = value.partition("@")
+    return head, rest.removesuffix(REQUEST_MARK)
 
 
 def skip_holds(facts: PrFacts, value: str) -> bool:
@@ -1385,10 +1459,17 @@ def deferral_active(
 
 
 def record_skip(
-    path: Path, cand: Candidate, state: PrState, skips: dict[str, str]
+    path: Path,
+    cand: Candidate,
+    state: PrState,
+    skips: dict[str, str],
+    *,
+    requested: bool = False,
 ) -> None:
     """Remember that this head needs no review; a new head or a human's answer makes it eligible again."""
-    skips[skip_key(cand.repo, cand.number)] = f"{state.head}@{stamp_now()}"
+    skips[skip_key(cand.repo, cand.number)] = (
+        f"{state.head}@{stamp_now()}{REQUEST_MARK if requested else ''}"
+    )
     save_skips(path, skips)
 
 
@@ -1541,6 +1622,7 @@ def owed_work(
     *,
     skips: dict[str, str],
     cutoff: str,
+    dormant: str = "",
     include_bots: bool = False,
     only_blocked: bool = False,
     recheck: bool = False,
@@ -1552,7 +1634,7 @@ def owed_work(
 ) -> tuple[list[Candidate], dict[tuple[str, int], tuple[str, str]]]:
     """Return the PRs that owe the bot work and, per PR, the urgency class and the owed-since stamp.
 
-    A request from the bot login makes a draft eligible, overrides the skip ledger for the head and
+    A request from the bot login makes a draft eligible, overrides an older skip of the head and
     keeps the PR owed as C5 when no C1-C4 class applies. A request this cycle cannot act on (head
     deferred, quota) stays pending: it belongs to the requester, and clearing it would hide their
     intent. Nothing in this cycle removes a request; GitHub clears it when the bot submits its
@@ -1574,7 +1656,12 @@ def owed_work(
         if only_blocked and not state.has_bot_block:
             continue
         skip = skips.get(skip_key(facts.repo, facts.number), "")
-        if not recheck and not requested and skip and skip_holds(facts, skip):
+        if (
+            not recheck
+            and (not requested or request_served(facts, skip))
+            and skip
+            and skip_holds(facts, skip)
+        ):
             continue
         held = (deferrals or {}).get(skip_key(facts.repo, facts.number))
         if not recheck and deferral_active(
@@ -1588,6 +1675,15 @@ def owed_work(
         due = obligation(facts, cutoff=cutoff) or (
             ("C5", facts.updated_at) if recheck or requested else None
         )
+        if due and not recheck and settling(facts.head_at, clock):
+            continue
+        if (
+            due
+            and due[0] == "C4"
+            and not (recheck or requested)
+            and shelved(facts, dormant=dormant)
+        ):
+            continue
         if due:
             owed[facts.repo, facts.number] = due
     return [
@@ -1754,6 +1850,17 @@ def create_worktree(
     return path
 
 
+class StillPushing(RuntimeError):
+    """The head moved after the census and is too new for a session."""
+
+
+def worktree_head(path: Path) -> tuple[str, str]:
+    """Return the commit a worktree is on and its committer date, empty when git cannot tell."""
+    res = run(["git", "-C", str(path), "log", "-1", "--format=%H %cI"])
+    head, _, date = res.stdout.strip().partition(" ")
+    return head, date
+
+
 def remove_worktree(checkout: Path, path: Path) -> None:
     """Drop the worktree and its registration, whatever the session left behind.
 
@@ -1912,6 +2019,13 @@ def review_skipped(output: str) -> bool:
     return SKIP_MARKER in output
 
 
+def review_replied(output: str) -> bool:
+    """Return whether the session answered threads and has no review to post."""
+    return any(
+        SKIP_MARKER in line and ", replied in " in line for line in output.splitlines()
+    )
+
+
 def review_withheld(output: str) -> bool:
     """Return whether the session formed a verdict and the claim gate refused to let it post.
 
@@ -2002,12 +2116,12 @@ def read_handover(cand: Candidate, directory: Path) -> Handover:
         event=event,
         body=gate.get("body") or "",
         inline=tuple(read_json_file(directory / "inline.json")),
-        replies=tuple(read_json_file(directory / "replies.json")),
     )
 
 
 def gate_args(cand: Candidate, directory: Path, event: str) -> list[str]:
     """Return the claim-gate call that re-validates a handover on the host."""
+    directory = directory.resolve()
     return [
         sys.executable,
         str(GATE_TOOL),
@@ -2035,20 +2149,86 @@ def gate_args(cand: Candidate, directory: Path, event: str) -> list[str]:
     ]
 
 
-def revalidate(cand: Candidate, handover: Handover) -> tuple[bool, str]:
-    """Re-run the claim gate on the handover and return its freshly composed body."""
-    res = run(gate_args(cand, handover.directory, handover.event))
+def revalidate(
+    cand: Candidate, handover: Handover, checkout: Path | None = None
+) -> tuple[dict[str, Any], str]:
+    """Re-run the claim gate on the handover and return its result, or nothing and the refusal.
+
+    The gate looks up the cited lines in the repository it runs in, so it runs in the checkout.
+    """
+    res = run(gate_args(cand, handover.directory, handover.event), cwd=checkout)
     if res.returncode != 0:
         detail = " ".join((res.stdout or res.stderr).split())[:300]
-        return False, detail
-    return True, (json.loads(res.stdout or "{}").get("body") or "")
+        return {}, detail
+    return json.loads(res.stdout), ""
+
+
+def request_served(facts: PrFacts, skip: str) -> bool:
+    """Return whether a session that knew of the request skipped this head since the last update."""
+    head, stamp = skip_record(skip)
+    answered = skip.endswith(REQUEST_MARK)
+    return answered and head == facts.head and stamp >= facts.updated_at
+
+
+def abstain_holds(facts: PrFacts, login: str, skip: str) -> bool:
+    """Return whether the bot's abstain on this head still stands, so no session runs.
+
+    A review request gets one session: the skip it leaves is newer than the PR's last update until
+    somebody asks again. An unreadable PR is held for this cycle.
+    """
+    state = facts.state
+    if (state.latest_state, state.latest_commit) != ("COMMENTED", facts.head):
+        return False
+    if review_requested(facts, login) and not request_served(facts, skip):
+        return False
+    label = f"{facts.repo}#{facts.number}"
+    command = [
+        sys.executable,
+        str(GATE_TOOL),
+        "--repo",
+        facts.repo,
+        "--pr",
+        str(facts.number),
+        "--bot",
+        login,
+        "--event",
+        "COMMENT",
+        "--draft",
+        "",
+        "--scan-injection",
+        "--scan-only",
+    ]
+    try:
+        res = run(command, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"held  {label}  content scan failed: {err}", file=sys.stderr)
+        return True
+    if res.returncode != 0:
+        detail = " ".join((res.stderr or res.stdout).split())[:300]
+        print(f"held  {label}  content scan failed: {detail}", file=sys.stderr)
+        return True
+    try:
+        scan = json.loads(res.stdout)
+        if not isinstance(scan["abstained"], bool) or not isinstance(
+            scan["warnings"], list
+        ):
+            raise TypeError("unexpected scan response")
+    except (KeyError, TypeError, ValueError):
+        print(f"held  {label}  invalid content scan response", file=sys.stderr)
+        return True
+    for warning in scan["warnings"]:
+        print(f"warning  {label}  {warning}", file=sys.stderr)
+    if scan["abstained"]:
+        print(f"held  {label}  scan hits not cleared", file=sys.stderr)
+    return scan["abstained"]
 
 
 def reply_args(cand: Candidate, reply: dict[str, Any]) -> list[str]:
     """Return the API call that answers one open thread, or edits the bot's own comment in it.
 
-    A thread the bot already had the last word on at this head gets no second comment: the earlier
-    one states the finding, so the run edits it in place instead of notifying everyone again.
+    A thread the bot already had the last word on gets no second comment unless it closes the point:
+    the earlier one states the finding, so the run edits it in place instead of notifying everyone
+    again.
     """
     if reply.get("comment"):
         return [
@@ -2072,7 +2252,12 @@ def reply_args(cand: Candidate, reply: dict[str, Any]) -> list[str]:
 
 
 def review_payload(
-    cand: Candidate, event: str, body: str, inline: tuple[dict[str, Any], ...]
+    cand: Candidate,
+    event: str,
+    body: str,
+    inline: tuple[dict[str, Any], ...],
+    *,
+    head: str,
 ) -> list[str]:
     """Return the one API call that posts a review together with its inline comments."""
     args = [
@@ -2083,6 +2268,8 @@ def review_payload(
         f"repos/{cand.repo}/pulls/{cand.number}/reviews",
         "-f",
         f"event={event}",
+        "-f",
+        f"commit_id={head}",
     ]
     if body:
         args += ["-f", f"body={body}"]
@@ -2123,25 +2310,37 @@ def reply_landed(cand: Candidate, reply: dict[str, Any]) -> bool:
     return res.returncode == 0 and bool(res.stdout.strip())
 
 
-def post_handover(cand: Candidate, handover: Handover) -> tuple[bool, str]:
-    """Validate the handover, answer the open threads first, then post one review.
+def post_handover(
+    cand: Candidate,
+    handover: Handover,
+    *,
+    head: str,
+    checkout: Path | None = None,
+    replies_only: bool = False,
+) -> tuple[bool, str]:
+    """Validate the handover, answer the open threads first, then post one review unless told not to.
 
     A reply that did not land aborts before the review; a review that fails after replies landed is
     reported with the threads it left behind, and nothing is retried.
     """
-    ok, body = revalidate(cand, handover)
-    if not ok:
-        return False, f"claim gate rejected the handover: {body}"
+    gate, refusal = revalidate(cand, handover, checkout)
+    if not gate:
+        return False, f"claim gate rejected the handover: {refusal}"
     landed = []
-    for reply in handover.replies:
+    for reply in [*gate["replies"], *gate["edits"]]:
+        target = reply.get("id") or reply.get("comment")
         res = run(reply_args(cand, reply))
         if res.returncode != 0 and not reply_landed(cand, reply):
             return (
                 False,
-                f"reply {reply.get('id')} did not land: {res.stderr.strip()[:120]}",
+                f"reply {target} did not land: {res.stderr.strip()[:120]}",
             )
-        landed.append(reply.get("id"))
-    res = run(review_payload(cand, handover.event, body, handover.inline))
+        landed.append(target)
+    if replies_only:
+        return True, ""
+    res = run(
+        review_payload(cand, handover.event, gate["body"], handover.inline, head=head)
+    )
     if res.returncode != 0:
         note = f"; replied in {landed}" if landed else ""
         return False, f"review post failed: {res.stderr.strip()[:120]}{note}"
@@ -2202,11 +2401,21 @@ def run_review(
     log_dir: Path,
     timeout: float,
     handover: bool = False,
+    census_head: str = "",
 ) -> ReviewOutcome:
-    """Run one review session in a host-created worktree and tee its output to a log."""
+    """Run one review session in a host-created worktree and tee its output to a log.
+
+    A head that replaced ``census_head`` waits like any other new head.
+    """
     fetch_pr_head(checkout, cand.number)
     before = workspace_state(checkout)
     worktree = create_worktree(checkout, cand)
+    head, head_at = worktree_head(worktree)
+    moved = head and census_head not in {"", head}
+    if moved and settling(head_at, datetime.now(UTC)):
+        remove_worktree(checkout, worktree)
+        msg = f"head moved to {head[:7]} less than {PUSH_SETTLE_S / 60:.0f} min ago"
+        raise StillPushing(msg)
     log_dir.mkdir(parents=True, exist_ok=True)
     for stale in (
         log_dir / f"{cand.slug}.gate.json",
@@ -2255,7 +2464,14 @@ def run_review(
     if timed_out:
         with log.open("a", encoding="utf-8") as handle:
             handle.write(f"\n--- REVIEW FAILED (timeout after {timeout:.0f}s) ---\n")
-        return ReviewOutcome(ok=False, skipped=False, log=log, reason=reason)
+        return ReviewOutcome(
+            ok=False,
+            skipped=False,
+            log=log,
+            reason=reason,
+            head=head,
+            checkout=checkout,
+        )
     output = log.read_text(encoding="utf-8", errors="replace")
     ok = review_succeeded(returncode, output) and not changed
     deferred = review_deferred(output) and not changed
@@ -2268,6 +2484,9 @@ def run_review(
         reason=reason,
         withheld=withheld,
         deferred=deferred,
+        replied=skipped and review_replied(output),
+        head=head,
+        checkout=checkout,
     )
 
 
@@ -2282,7 +2501,7 @@ def may_approve_run(
     """Tell whether the bot may release the held CI run of this PR.
 
     Only an outside first-time or returning contributor in an allowlisted repository qualifies, and only
-    after a review that found nothing to change (``APPROVE``). The static review is the gate, so a finding
+    after a review that found nothing blocking (``APPROVE``). The static review is the gate, so a finding
     that makes the verdict ``REQUEST_CHANGES`` or a ``COMMENT`` never releases a run.
     """
     return (
@@ -2611,7 +2830,8 @@ def post_and_confirm(
     supervisor that started a second batch), and both would post seconds apart. The census state is
     a snapshot, so the state is re-read here, next to the write it guards: only a review count that
     grew since that snapshot proves another session posted, while a head the bot already reviewed in
-    an earlier cycle still needs its new verdict.
+    an earlier cycle still needs its new verdict. A review of a head that is gone answers nobody, so a
+    moved head is left to a later cycle.
     """
     try:
         handover = read_handover(cand, handover_dir(log_dir, cand))
@@ -2620,7 +2840,17 @@ def post_and_confirm(
     state = live_state(cand, login)
     if state is not None and reviewed_since_census(state, before):
         return True, f"already reviewed on {state.head}"
-    posted, reason = post_handover(cand, handover)
+    if state is not None and not state.is_open:
+        return False, "the PR is no longer open"
+    if state is not None and state.head != outcome.head:
+        return False, f"head moved to {state.head[:7]} during the review"
+    posted, reason = post_handover(
+        cand,
+        handover,
+        head=outcome.head,
+        checkout=outcome.checkout,
+        replies_only=outcome.replied,
+    )
     if not posted:
         return False, reason
     return confirm_posted(
@@ -2643,7 +2873,7 @@ def settle(
     if outcome.withheld:
         posted = outcome.log.read_text(encoding="utf-8", errors="replace")
         return True, withheld_reason(posted)
-    if post_from_host(args) and not outcome.skipped:
+    if post_from_host(args) and (outcome.replied or not outcome.skipped):
         return post_and_confirm(cand, log_dir, login, outcome, before=before)
     dry_run = args.dry_run or args.no_post
     return confirm_posted(
@@ -2664,6 +2894,7 @@ def track_outcome(
     cache: Path,
     skips: dict[str, str],
     deferrals: dict[str, dict[str, Any]],
+    requested: bool = False,
 ) -> tuple[bool, bool]:
     """Record what one session decided and return whether it deferred and whether it was parked.
 
@@ -2671,7 +2902,7 @@ def track_outcome(
     ``DEFER_PARK_AFTER`` attempts have proved that waiting is futile, so no cooldown brings it back.
     """
     if outcome.withheld:
-        record_skip(cache / SKIP_LEDGER, cand, state, skips)
+        record_skip(cache / SKIP_LEDGER, cand, state, skips, requested=requested)
         return False, False
     runs = head_runs(cand.repo, state.head) if outcome.skipped else []
     pending = outcome.skipped and (outcome.deferred or checks_pending(runs))
@@ -2681,7 +2912,7 @@ def track_outcome(
     deferred = pending and 1 + count < DEFER_PARK_AFTER
     parked = pending and not deferred
     if (outcome.skipped and not pending) or parked:
-        record_skip(cache / SKIP_LEDGER, cand, state, skips)
+        record_skip(cache / SKIP_LEDGER, cand, state, skips, requested=requested)
     if deferred:
         record_deferral(
             cache / DEFER_LEDGER,
@@ -2744,6 +2975,7 @@ def review_candidate(
     requested: bool = False,
 ) -> bool:
     """Review one candidate and return whether its head now needs no further review."""
+    requested = requested or (facts is not None and review_requested(facts, login))
     label = f"{owed[0]} {format_wait(wait_seconds(owed[1]))}"
     deferred_row = (deferrals or {}).get(skip_key(cand.repo, cand.number))
     if deferred_row and deferred_row.get("head") == state.head:
@@ -2774,26 +3006,35 @@ def review_candidate(
             model=args.model,
             auto=args.auto,
             block_live=state.block_live,
-            requested=requested
-            or (facts is not None and review_requested(facts, login)),
+            requested=requested,
             extra_args=args.runner_args,
             log_dir=log_dir,
             timeout=args.timeout,
             handover=handover_mode(args),
+            census_head="" if args.recheck or args.pr else state.head,
         )
+    except StillPushing as err:
+        print(f"wait  {cand.repo}#{cand.number}  {err}", file=sys.stderr)
+        return True
     except RuntimeError as err:
         print(f"FAILED  {cand.repo}#{cand.number}: {err}", file=sys.stderr)
         return False
-    deferred, parked = track_outcome(
-        cand,
-        state,
-        outcome,
-        cache=cache,
-        skips=skips,
-        deferrals=deferrals if deferrals is not None else {},
-    )
     ok, reason = settle(
         cand, outcome, args=args, log_dir=log_dir, login=login, before=state
+    )
+    unanswered = outcome.replied and not ok
+    deferred, parked = (
+        (False, False)
+        if unanswered
+        else track_outcome(
+            cand,
+            state,
+            outcome,
+            cache=cache,
+            skips=skips,
+            deferrals=deferrals if deferrals is not None else {},
+            requested=requested,
+        )
     )
     if ok and not outcome.skipped and facts is not None and post_from_host(args):
         released = approve_after_post(cand, facts, log_dir, dry_run=args.dry_run)
@@ -2806,7 +3047,7 @@ def review_candidate(
         "withheld"
         if outcome.withheld
         else ("defer" if deferred else "skip")
-        if outcome.skipped
+        if outcome.skipped and not unanswered
         else ("ok" if ok else "FAILED")
     )
     if parked:
@@ -2952,11 +3193,24 @@ def run_cycle(args: argparse.Namespace) -> int:
         deferrals=deferrals,
         cooldown=args.defer_retry,
         cutoff=stamp_days_ago(FRESH_DAYS),
+        dormant=stamp_days_ago(DORMANT_DAYS),
         include_bots=args.include_bots,
         only_blocked=args.only_blocked,
         recheck=args.recheck,
         shard=args.shard,
     )
+    if not (args.recheck or args.list or args.dry_run):
+        held = {
+            (facts.repo, facts.number)
+            for facts in found
+            if (facts.repo, facts.number) in owed
+            and abstain_holds(
+                facts, login, skips.get(skip_key(facts.repo, facts.number), "")
+            )
+        }
+        candidates = [
+            cand for cand in candidates if (cand.repo, cand.number) not in held
+        ]
     print(
         f"census: {len(found)} open PRs, {len(owed)} owed, {len(candidates)} eligible",
         file=sys.stderr,

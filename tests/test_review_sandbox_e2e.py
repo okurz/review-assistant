@@ -92,7 +92,7 @@ def test_the_scan_names_its_source(run):
     for gate_file in handovers:
         gate = json.loads(gate_file.read_text(encoding="utf-8"))
         if gate.get("injection"):
-            assert gate["event"] == "COMMENT"
+            assert gate["event"] != "APPROVE"
             assert any(hit.get("source") for hit in gate["injection"])
 
 

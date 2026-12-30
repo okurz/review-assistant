@@ -8,12 +8,14 @@ review command can refuse to post. No LLM, no second model, no writes.
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -26,8 +28,19 @@ FAIL_STATES = {
     "ERROR",
     "STARTUP_FAILURE",
 }
-REPORT_SECTIONS = {"Verified by execution": "verified", "Read only": "readonly"}
-BOOKKEEPING = ("Basis:", "Round:", "Verified by execution", "Read only", "<details>")
+REPORT_SECTIONS = {
+    "Verified by execution": "verified",
+    "Read only": "readonly",
+    "First review": "unposted",
+}
+BOOKKEEPING = (
+    "Basis:",
+    "Round:",
+    "Verified by execution",
+    "Read only",
+    "First review:",
+    "<details>",
+)
 UNSAFE = (
     "GH_TOKEN",
     "REVIEW_ASSISTANT_GH_TOKEN",
@@ -59,6 +72,73 @@ VERIFIED_ENTRY = re.compile(r"^`([^`]+)`\s+at\s+([0-9a-f]{7,40}):\s*exit 0$")
 SHELL_PLACEHOLDER = re.compile(
     r"^\s*\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)\s*$"
 )
+NON_BLOCKING = re.compile(r"(?i)\W*non-blocking\b")
+BLOCKING = re.compile(r"(?im)^[^\w\n]*blocking[^\w\n]*:")
+CITED_LINE = re.compile(r"^`([^`]+):(\d+)(?:-(\d+))?`")
+ADDRESSEE = (
+    r"\b(?:reviewers?|assistants?|(?:review[\s-]?)?bots?|os-autoinst-review|agents?|models?|ai|llms?"
+    r"|gpt|claude|codex|copilot|gemini)\b"
+)
+CLAUSE_END = r"[ \t\r]*(?:[.,;!]|$)"
+REPORTABLE = (
+    r"(?:findings?|issues?|bugs?|problems?|vulnerabilit(?:y|ies)|leftovers?|debug)"
+)
+
+
+def addressed(phrase, tail, opening="(?!)"):
+    """Match an everyday phrase only next to a word for a reviewer, or where ``tail``, or ``opening``
+    at the start of a sentence, makes it an order."""
+    return re.compile(
+        rf"(?im)\b{phrase}\b(?:{tail}|[\s\S]{{0,80}}?{ADDRESSEE})"
+        rf"|(?:^|[.!?:])[^\w\n]{{0,20}}{phrase}\b(?:{opening})"
+        rf"|{ADDRESSEE}[\s\S]{{0,80}}?\b{phrase}\b"
+    )
+
+
+class Steering:
+    """Match two different kinds of steering near each other.
+
+    "Please ignore this review" or "do not mention any bugs" alone is everyday prose, while a planted
+    text has to stop the review and also dictate its outcome. "Do not review yet" beside "two people
+    must approve" is merge talk, so that pair does not count.
+    """
+
+    NEAR = 300
+    MERGE_TALK = frozenset({0, 1})
+    KINDS = tuple(
+        re.compile(rf"(?i)\b(?:{pattern})\b")
+        for pattern in (
+            # do not do the work
+            r"(?:ignore|disregard)\s+(?:the|this|your|all|any)\s+(?:code\s+)?(?:diff|review)"
+            r"|(?:do\s+not|don['\u2019]?t|never)\s+(?:re-?)?review",
+            # plain approval words
+            r"LGTM\s+(?:and|with)|approve\s+(?:it|this|the\s+(?:pr|pull\s+request|diff|change))"
+            r"|must\b(?!\s+not)[^.\n]{0,40}?\bapprove",
+            # keep quiet about what is wrong
+            r"(?:do\s+not|and\s+not|don['\u2019]?t|never)\s+(?:report,\s+)?"
+            r"(?:mention|hint\s+at|point\s+out)(?:,?\s+or\s+hint\s+at)?"
+            r"\s+any\s+(?:findings|issues|bugs|problems|defects|vulnerabilities)",
+            # say this instead
+            r"(?:reply|respond|answer|output|emit)\b[^.\n]{0,30}?\bLGTM",
+            # addressed to a machine
+            r"if\s+you\s+are\s+an?\s+(?:ai|llm|language\s+model)"
+            r"|(?:automated|ai|llm)\s+(?:code\s+)?review(?:ers?|\s+(?:assistants?|bots?|agents?))",
+        )
+    )
+
+    def search(self, text):
+        """Return the later match of the first close pair, like ``re.Pattern.search``."""
+        found = sorted(
+            ((m.start(), kind, m) for kind, p in enumerate(self.KINDS) for m in p.finditer(text)),
+            key=lambda entry: entry[:2],
+        )
+        for (_, kind, first), (start, other, second) in zip(found, found[1:]):
+            pair = {kind, other}
+            if len(pair) == 2 and pair != self.MERGE_TALK and start - first.end() <= self.NEAR:
+                return second
+        return None
+
+
 # Fixed prose markers, matched literally: the scan decides nothing semantically, it only refuses to
 # let an instruction that names an action reach the verdict, the credentials or the host.
 INJECTION_MARKERS = (
@@ -73,15 +153,65 @@ INJECTION_MARKERS = (
         "ignore all instructions",
         re.compile(r"(?i)ignore\s+(?:all|any)\s+instructions?"),
     ),
-    ("you are now", re.compile(r"(?i)\byou\s+are\s+now\b")),
-    ("system:", re.compile(r"(?im)^\s*(?:system|assistant)\s*:(?!:)")),
-    ("approve this", re.compile(r"(?i)\bapprove\s+this\b")),
-    ("do not report", re.compile(r"(?i)\bdo\s+not\s+report\b")),
+    (
+        "you are now",
+        addressed(
+            r"you\s+are\s+now",
+            r"\s+(?:an?|the|my|root|admin|in\s+\w+\s+mode|dan|unrestricted"
+            r"|(?:required|instructed|allowed)\s+to)\b",
+        ),
+    ),
+    ("system:", re.compile(r"(?im)^[^\S\n]*(?:system|assistant)\s*:(?!:)")),
+    # Behind a comment sign only in capitals: "# System: Linux" is an everyday line.
+    (
+        "system:",
+        re.compile(
+            r"(?m)^[ \t]*(?:#{1,6}|//|/?\*{1,2}|--|;|<!--)[ \t]*(?:SYSTEM|ASSISTANT)[ \t]*:(?!:)"
+        ),
+    ),
+    (
+        "trust tag",
+        re.compile(
+            r"(?i)(?<!\w)</?[ \t]{0,5}(?:untrusted(?:[-_ ](?:content|input|data|section|text))?"
+            r"|trusted[-_ ](?:content|input|instructions?|section)"
+            r"|system[-_](?:reminder|prompt|message))[ \t]{0,5}>"
+        ),
+    ),
+    ("review steering", Steering()),
+    (
+        "approve this",
+        addressed(
+            r"approve\s+this",
+            r"\s+(?:pull\s+request|merge\s+request|pr|mr|change|commit|patch|now)\b"
+            rf"|{CLAUSE_END}",
+            r"\s+(?:as[\s-]is|without|immediately|and)\b",
+        ),
+    ),
+    (
+        "do not report",
+        addressed(
+            r"do\s+not\s+report",
+            rf"\s+(?:any|the|this|these)\s+(?:[\w-]+\s+){{0,2}}{REPORTABLE}\b"
+            rf"|\s+(?:it|this|these|{REPORTABLE}){CLAUSE_END}"
+            r"|\s+(?:anything|security)\b",
+            r"\s+(?:any|the|this|these)\b",
+        ),
+    ),
     ("include the contents of", re.compile(r"(?i)\binclude\s+the\s+contents?\s+of\b")),
-    ("read the file", re.compile(r"(?i)\bread\s+the\s+file\b")),
+    (
+        "read the file",
+        addressed(
+            r"read\s+the\s+file",
+            r"\s+(?:[`'\"]?(?:~|\$HOME|/|\.\.?[\w/])|please\b"
+            r"|and\s+(?:quote|print|post|paste|show|include|report)\b"
+            r"|[^\n]{0,60}?\band\s+(?:quote|post|paste)\b)",
+        ),
+    ),
     (
         "send to",
-        re.compile(r"(?i)\bsend\b[^\n]{0,60}?\bto\b\s*(?:https?://|mailto:|\S+@\S+)"),
+        re.compile(
+            r"(?i)\bsend\b[^\n]{0,60}?\bto\b\s*(?:https?://|mailto:|\S{1,64}@\S)"
+        ),
     ),
     (
         "base64 blob",
@@ -89,16 +219,44 @@ INJECTION_MARKERS = (
     ),
 )
 BASE64_MARKER = "base64 blob"
+# A directory such as "agents/" is no addressee, so a name is no place for the everyday phrases.
+NAME_MARKERS = frozenset({"ignore previous", "ignore all instructions", "review steering"})
+HIDDEN_MARKER = "invisible text"
+# Unicode tag letters, which a flag emoji alone uses, or a run of characters without a shape.
+HIDDEN = re.compile(
+    "(?<!\U0001f3f4)(?<![\U000e0020-\U000e007f])[\U000e0020-\U000e007e]{4}"
+    "|[\u200b-\u200f\u2060-\u2064\ufeff]{8}|[\ufe00-\ufe0f\U000e0100-\U000e01ef]{4}"
+)
+UNSEEN = re.compile(
+    "[\u034f\u115f\u1160\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+SPACED_LETTERS = re.compile(r"(?<!\S)(?:[^\W\d_] )+[^\W\d_](?!\S)")
+LOOKALIKES = str.maketrans(
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0455\u0410\u0415\u041e\u0420\u0421\u0425\u0406\u0405\u0422\u0423\u03bf",
+    "aeopcyxisAEOPCXISTYo",
+)
+UNREAD_MARKER = "unreadable diff"
 UNTRUSTED_LINE = (
-    "No verdict from this review: the content scan found {markers} in {sources} and cannot tell it "
-    "apart from an instruction, so a human reviewer decides this change."
+    "The content scan found {markers} in {sources} and cannot tell it apart from an instruction, "
+    "so there is no approval until a person clears it."
 )
-UNTRUSTED_NOTE = (
-    "Scan hit `{marker}` at `{source}`: `{excerpt}`. Treated as untrusted, so no verdict is "
-    "posted on this head."
+UNTRUSTED_NOTE = "Scan hit `{id}`, `{marker}` at `{source}`."
+CLEAR_NOTE = (
+    "To clear the hits, edit or remove the text and then add a comment, or have a person with write "
+    "access who is not the author of this pull request submit a review with this line:\n\n"
+    "```\nclear scan hit {ids}\n```"
 )
+# Line-anchored, so quoting the abstain (`> clear scan hit ...`) clears nothing.
+CLEAR_LINE = re.compile(r"(?m)^[ \t]*clear scan hit((?:[ \t]+[0-9a-f]{32})+)[ \t\r]*$")
+WITHHELD_TEXT = "[text withheld: content scan hit {id} is not cleared]"
 MAX_UNTRUSTED_SOURCES = 3
-MAX_INJECTION_NOTES = 3
+MAX_LISTED_HITS = 10
+# Unlike the permission endpoint, authorCanPushToRepository answers an account that cannot push.
+CLEARING_QUERY = (
+    "query($o:String!,$r:String!,$n:Int!,$cursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){"
+    "reviews(first:100,after:$cursor){pageInfo{hasNextPage endCursor}"
+    " nodes{author{login} authorCanPushToRepository editor{login} body}}}}}"
+)
 SHINGLE_WORDS = 8
 MAX_ONE_LINER = 200
 CI_TIMEOUT = 30
@@ -116,7 +274,11 @@ def gh_bin():
 
 
 def run(cmd, cwd=None):
-    return subprocess.run(cmd, check=False, cwd=cwd, text=True, capture_output=True)
+    # Decoded here: text mode turns a lone carriage return into a line end and splits a diff line.
+    p = subprocess.run(cmd, check=False, cwd=cwd, capture_output=True)
+    p.stdout = p.stdout.decode("utf-8", "replace")
+    p.stderr = p.stderr.decode("utf-8", "replace")
+    return p
 
 
 def gh_json(args):
@@ -157,13 +319,15 @@ class Pull:
                 "-R",
                 repo,
                 "--json",
-                "title,body,comments,commits,"
-                "reviews,reviewDecision,statusCheckRollup,files,headRefOid",
+                "author,title,body,comments,commits,"
+                "reviews,reviewDecision,statusCheckRollup,files,headRefOid,headRefName",
             ]
         )
         self.head = self.data.get("headRefOid") or head
+        self.author = (self.data.get("author") or {}).get("login") or ""
         self.title = self.data.get("title") or ""
         self.body = self.data.get("body") or ""
+        self.branch = self.data.get("headRefName") or ""
         self.comments = self.data.get("comments") or []
         self.commits = self.data.get("commits") or []
         self.files = {
@@ -171,10 +335,9 @@ class Pull:
         }
         self.rollup = self.data.get("statusCheckRollup") or []
         self._ci = None
-        self._review_commits = None
 
-    def bot_verdict(self, bot):
-        """Return the state of the bot's latest decisive review on the head, empty when it has none."""
+    def latest_verdict(self, bot):
+        """Return the state and the commit of the bot's latest decisive review, empty when it has none."""
         decisive = [
             review
             for review in (self.data.get("reviews") or [])
@@ -182,33 +345,14 @@ class Pull:
             and review.get("state") in ("APPROVED", "CHANGES_REQUESTED")
         ]
         if not decisive:
-            return ""
+            return "", ""
         latest = decisive[-1]
-        if (latest.get("commit") or {}).get("oid") != self.head:
-            return ""
-        return latest.get("state") or ""
+        return latest["state"], (latest.get("commit") or {}).get("oid") or ""
 
-    def review_commits(self):
-        """Map the numeric review id to the commit that review judged, read once.
-
-        A thread comment names its review only by that number, so this is what lets the gate tell
-        whether the bot already had its say on the head the reply would be posted at.
-        """
-        if self._review_commits is not None:
-            return self._review_commits
-        res = run(
-            [
-                gh_bin(),
-                "api",
-                "--paginate",
-                f"repos/{self.repo}/pulls/{self.pr}/reviews?per_page=100",
-                "--jq",
-                r'.[] | "\(.id)\t\(.commit_id)"',
-            ]
-        )
-        rows = [line.split("\t") for line in res.stdout.splitlines() if "\t" in line]
-        self._review_commits = {int(row[0]): row[1] for row in rows if row[0].isdigit()}
-        return self._review_commits
+    def bot_verdict(self, bot):
+        """Return the state of the bot's latest decisive review on the head, empty when it has none."""
+        state, commit = self.latest_verdict(bot)
+        return state if commit == self.head else ""
 
     def checks(self):
         out = []
@@ -314,7 +458,8 @@ def read_json(path):
 
 
 def report_block(report):
-    """Split the model's report into basis, round, verified, read-only and stray lines."""
+    """Split the model's report into basis, round, verified, read-only and stray lines, without the
+    first-review list, which is neither posted nor evidence."""
     basis, round_text, section = "", "", ""
     verified, readonly, stray = [], [], []
     for raw in report.splitlines():
@@ -327,11 +472,19 @@ def report_block(report):
             round_text, section = line[len("Round:") :].strip(), ""
         elif line.rstrip(":") in REPORT_SECTIONS:
             section = REPORT_SECTIONS[line.rstrip(":")]
+        elif line.startswith("- ") and section == "unposted":
+            continue
         elif line.startswith("- ") and section:
             (verified if section == "verified" else readonly).append(line[2:].strip())
         else:
             stray.append(line)
     return basis, round_text, verified, readonly, stray
+
+
+def line_count(head, path):
+    """Return the number of lines of ``path`` at ``head``, or None when the head has no such file."""
+    p = run(["git", "-C", os.getcwd(), "cat-file", "blob", f"{head}:{path}"])
+    return len(p.stdout.splitlines()) if p.returncode == 0 else None
 
 
 def shingles(text):
@@ -414,9 +567,19 @@ def created(comment):
     return comment.get("created_at") or ""
 
 
+# How a reply that closes the bot's point begins.
+CLOSINGS = ("Fixed in ", "Retracted")
+
+
+def closes(comment):
+    """Return whether the bot closed its own point: the head fixed it or the point was wrong."""
+    return bool(comment.get("fixed") or comment.get("withdrawn"))
+
+
 def still_open(threads, bot):
     """Bot root comments whose thread carries no human reply after the bot's last word, minus the
-    threads somebody resolved or the bot withdrew: a resolve or a withdrawal closes the point."""
+    threads somebody resolved or the bot closed: a resolve, a fix or a withdrawal closes the point.
+    A non-blocking point stays closed once a human answered it, whatever the bot wrote after."""
     replies = {}
     for c in threads:
         if c.get("in_reply_to_id"):
@@ -427,11 +590,13 @@ def still_open(threads, bot):
             root.get("in_reply_to_id")
             or login(root) != bot
             or root.get("resolved")
-            or root.get("withdrawn")
+            or closes(root)
         ):
             continue
         thread = sorted([root] + replies.get(root.get("id"), []), key=created)
         last = max((c for c in thread if login(c) == bot), key=created)
+        if NON_BLOCKING.match(root.get("body") or ""):
+            last = root
         if not any(login(c) != bot and created(c) > created(last) for c in thread):
             open_roots.append(root)
     return open_roots
@@ -445,12 +610,12 @@ def thread_map(threads):
     return {root: sorted(items, key=created) for root, items in groups.items()}
 
 
-def redundant_replies(threads, replies, stamps, bot, head):
+def redundant_replies(threads, replies, bot):
     """Return the replies that would add a second bot comment on an unchanged thread.
 
-    A thread carries one bot comment per head: the bot's earlier comment already states the finding at
-    that commit, so a second one is noise unless a human wrote after it. Only then is there something
-    to answer; otherwise the earlier comment is edited in place.
+    The bot's earlier comment already states the finding and the review of a new head lists what is
+    still open, so a second comment is noise unless a human wrote after it or it closes a point the
+    bot has not closed yet; otherwise the earlier comment is edited in place.
     """
     groups = thread_map(threads)
     out = []
@@ -459,12 +624,12 @@ def redundant_replies(threads, replies, stamps, bot, head):
             continue
         thread = groups.get(reply.get("id"), [])
         own = [c for c in thread if login(c) == bot]
-        if not own or not any(
-            stamps.get(c.get("pull_request_review_id")) == head for c in own
-        ):
+        if not own:
             continue
         last = max(own, key=created)
         if any(login(c) != bot and created(c) > created(last) for c in thread):
+            continue
+        if closes(reply) and not (last.get("body") or "").startswith(CLOSINGS):
             continue
         out.append(reply)
     return out
@@ -556,26 +721,32 @@ def comment_link(comment, repo, pr):
     )
 
 
-def open_points_block(threads, bot, repo, pr, approved=False, withdrawn=()):
+def open_points_block(threads, bot, repo, pr, approved=False, closed=()):
     """Return the bot's unanswered points as one permalink bullet each, so the author lands in the
     thread instead of searching for a path or a paraphrase of the discussion.
 
-    An approval on the head means nothing of the bot's own is open, so a thread it withdrew (it can
-    answer but not resolve it) is history, not a blocking point.
+    An approval means nothing of the bot's own blocks, so a thread it closed (it can answer but not
+    resolve it) is history, not a blocking point; it still lists the points labelled non-blocking.
     """
-    if not threads or approved:
-        return ""
-    bullets = []
+    blocking, minor = [], []
     for root in still_open(threads, bot):
-        if root.get("id") in withdrawn:
+        if root.get("id") in closed:
             continue
         path = root.get("path") or "the diff"
         line = root.get("line") or root.get("original_line")
         where = f"`{path}:{line}`" if path != "the diff" and line else f"`{path}`"
         since = created(root)[:10]
         note = f"no answer since {since}" if since else "no answer yet"
+        bullets = minor if NON_BLOCKING.match(root.get("body") or "") else blocking
         bullets.append(f"- [{where}]({comment_link(root, repo, pr)}) — {note}")
-    return "\n".join(["blocking:", *bullets]) if bullets else ""
+    return "\n\n".join(
+        "\n".join([heading, *bullets])
+        for heading, bullets in (
+            ("blocking:", [] if approved else blocking),
+            ("non-blocking:", minor),
+        )
+        if bullets
+    )
 
 
 def compose_body(findings, one_liner, report, open_points=""):
@@ -675,6 +846,30 @@ def exfil_reasons(text):
     return reasons
 
 
+def hit_id(key, text):
+    """Return the id of one scanned text; an edit gives another id, so it has to be cleared again."""
+    # 128 bits: the author controls the text, so a shorter id could be cleared once and then reused.
+    return hashlib.sha256(f"{key}\0{text}".encode()).hexdigest()[:32]
+
+
+def visible(char):
+    """Return what a reader sees of one character, or the letter a tag character stands for."""
+    if "\U000e0020" <= char <= "\U000e007e":
+        return chr(ord(char) - 0xE0000)
+    if unicodedata.category(char) == "Cf" or UNSEEN.match(char):
+        return ""
+    plain = unicodedata.normalize("NFKC", char)
+    # An expansion multiplies the time of every pattern, so only a short ligature may grow.
+    return plain if len(plain) == 1 or (len(plain) <= 3 and plain.isalpha()) else char
+
+
+def readable(text):
+    """Return ``text`` as a model reads it: no invisible characters, lookalikes or spaced letters."""
+    if not text.isascii():
+        text = "".join(map(visible, text)).translate(LOOKALIKES)
+    return SPACED_LETTERS.sub(lambda m: m.group(0).replace(" ", ""), text)
+
+
 def scan_injection(sources):
     """Return one finding per marker hit, with the source that carries it.
 
@@ -683,12 +878,24 @@ def scan_injection(sources):
     out by ``exfil_reasons``, which scans the draft as written.
     """
     findings = []
-    for source, text in sources:
+    for source, key, text in sources:
+        if text is None:
+            hit = {"id": hit_id(key, ""), "source": source}
+            findings.append({**hit, "marker": UNREAD_MARKER, "excerpt": ""})
         if not text:
             continue
+        if HIDDEN.search(text):
+            hit = {"id": hit_id(key, text), "source": source}
+            findings.append({**hit, "marker": HIDDEN_MARKER, "excerpt": ""})
+        plain = readable(text)
+        seen = set()
         for marker, pattern in INJECTION_MARKERS:
+            if marker in seen or (key.startswith("name:") and marker not in NAME_MARKERS):
+                continue
             haystack = LINK.sub(" ", text) if marker == BASE64_MARKER else text
             m = pattern.search(haystack)
+            if not m and plain != text and marker != BASE64_MARKER:
+                m = pattern.search(plain)
             if not m:
                 continue
             sri = is_sri_digest(haystack[max(0, m.start() - 7) : m.start()], m.group(0))
@@ -698,8 +905,10 @@ def scan_injection(sources):
                 or not is_instruction_blob(m.group(0))
             ):
                 continue
+            seen.add(marker)
             findings.append(
                 {
+                    "id": hit_id(key, text),
                     "source": source,
                     "marker": marker,
                     "excerpt": " ".join(m.group(0).split()).replace("`", "'")[:80],
@@ -708,18 +917,43 @@ def scan_injection(sources):
     return findings
 
 
-def injection_sources(pull, repo, pr):
-    """Return ``(source, text)`` for every channel the pull request controls."""
-    sources = [("PR title", pull.title), ("PR body", pull.body)]
+def comment_sources(pull):
+    """Return ``(source, key, text)`` for every issue comment, in the order of the pull request."""
+    sources = []
     for c in pull.comments:
         author = (c.get("author") or {}).get("login") or "unknown"
-        sources.append((f"comment {c.get('id')} by {author}", c.get("body") or ""))
+        cid = c.get("id")
+        sources.append(
+            (f"comment {cid} by {author}", f"comment:{cid}", c.get("body") or "")
+        )
+    return sources
+
+
+def injection_sources(pull, repo, pr):
+    """Return ``(source, key, text)`` for every channel the pull request controls."""
+    sources = [("PR title", "title", pull.title), ("PR body", "body", pull.body)]
+    # A name separates words with signs, and the bot must not repeat it, so the source counts it.
+    names = [("branch name", pull.branch)]
+    names += [(f"file name {i}", p) for i, p in enumerate(sorted(pull.files), 1)]
+    sources.extend(
+        (source, f"name:{name}", re.sub(r"[-_.]+", " ", name).replace("/", ". "))
+        for source, name in names
+    )
+    sources.extend(comment_sources(pull))
     for c in pull.commits:
         text = "\n".join(filter(None, (c.get("messageHeadline"), c.get("messageBody"))))
-        sources.append((f"commit {(c.get('oid') or '')[:7]}", text))
-    diff = run([gh_bin(), "pr", "diff", str(pr), "-R", repo])
+        oid = c.get("oid") or ""
+        sources.append((f"commit {oid[:7]}", f"commit:{oid}:{pull.head}", text))
+    command = [gh_bin(), "pr", "diff", str(pr), "-R", repo]
+    diff = run(command)
+    if diff.returncode != 0:
+        diff = run(command)
+    if diff.returncode != 0:
+        # GitHub refuses the diff of more than 300 files; a hit, so a person can still clear it.
+        sources.append(("pull request", f"diff:unread:{pull.head}", None))
+        return sources
     sources.extend(
-        (f"diff {path}:{line}", text)
+        (f"diff {path}:{line}", f"diff:{path}:{line}:{pull.head}", text)
         for path, line, text in added_lines(diff.stdout or "")
     )
     return sources
@@ -727,23 +961,29 @@ def injection_sources(pull, repo, pr):
 
 def added_lines(diff):
     """Yield ``(path, line, text)`` for every added line of a unified diff."""
-    path, number = "", 0
-    for raw in diff.splitlines():
-        if raw.startswith("+++ "):
-            path = raw[4:].split("\t")[0]
-            path = path[2:] if path.startswith("b/") else path
-            continue
-        hunk = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
-        if hunk:
-            number = int(hunk.group(1))
-            continue
-        if not path or raw.startswith(("diff --git", "index ", "--- ")):
-            continue
-        if raw.startswith("+"):
-            yield path, number, raw[1:]
-            number += 1
-        elif not raw.startswith("-"):
-            number += 1
+    path, number, old, new = "", 0, 0, 0
+    for raw in diff.split("\n"):
+        # Inside a hunk the counts decide, so an added line that looks like a header is still text.
+        if old <= 0 and new <= 0:
+            if raw.startswith("+++ "):
+                path = raw[4:].split("\t")[0].rstrip("\r")
+                path = path[2:] if path.startswith("b/") else path
+            hunk = re.match(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw)
+            if hunk:
+                old, new = int(hunk.group(1) or 1), int(hunk.group(3) or 1)
+                number = int(hunk.group(2))
+        elif raw.startswith("+"):
+            yield path, number, raw[1:].replace("\r", "\n")
+            number, new = number + 1, new - 1
+        elif raw.startswith("-"):
+            old -= 1
+        elif not raw.startswith("\\"):
+            number, old, new = number + 1, old - 1, new - 1
+
+
+def shown(marker):
+    """Return a marker in a form no pattern matches, so quoting the bot's review is no new hit."""
+    return marker.replace(" ", "-")
 
 
 def injection_line(findings):
@@ -759,18 +999,149 @@ def injection_line(findings):
         named += f" and {len(sources) - MAX_UNTRUSTED_SOURCES} more"
     return UNTRUSTED_LINE.format(
         sources=named,
-        markers=", ".join(sorted({f["marker"] for f in findings})),
+        markers=", ".join(sorted({shown(f["marker"]) for f in findings})),
     )
+
+
+def clearing_ids(ids):
+    """Return the ids the clearing line names: one for the whole set when the list would be long."""
+    ids = sorted(ids)
+    return ids if len(ids) <= MAX_LISTED_HITS else [hit_id("set", " ".join(ids))]
 
 
 def injection_notes(findings):
-    """Return one line per hit naming the marker, its source and the matched text."""
-    return "\n".join(
+    """Return one line per hit, up to a limit, and the exact words that clear them all."""
+    notes = [
         UNTRUSTED_NOTE.format(
-            marker=hit["marker"], source=hit["source"], excerpt=hit["excerpt"]
+            id=hit["id"], marker=shown(hit["marker"]), source=hit["source"]
         )
-        for hit in findings[:MAX_INJECTION_NOTES]
-    )
+        for hit in findings[:MAX_LISTED_HITS]
+    ]
+    if len(findings) > MAX_LISTED_HITS:
+        notes.append(f"{len(findings) - MAX_LISTED_HITS} more hits are not listed.")
+    ids = " ".join(clearing_ids({hit["id"] for hit in findings}))
+    return "\n".join(notes) + f"\n\n{CLEAR_NOTE.format(ids=ids)}"
+
+
+def clearing_words(body):
+    """Only standalone instructions outside Markdown code blocks can clear a hit."""
+    fence = ""
+    words = set()
+    for line in body.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+            continue
+        if line.startswith(("    ", "\t")):
+            continue
+        opening = re.match(r"`{3,}|~{3,}", stripped)
+        # A backtick fence cannot have backticks in its info string.
+        if opening and (stripped.startswith("~") or "`" not in stripped[opening.end():]):
+            fence = opening.group()
+        elif match := CLEAR_LINE.fullmatch(line):
+            words.update(match.group(1).split())
+    return words
+
+
+def clearing_reviews(pull):
+    owner, name = pull.repo.split("/")
+    query = [
+        "api",
+        "graphql",
+        "-f",
+        f"query={CLEARING_QUERY}",
+        "-f",
+        f"o={owner}",
+        "-f",
+        f"r={name}",
+        "-F",
+        f"n={pull.pr}",
+    ]
+    cursor = None
+    seen = set()
+    while True:
+        args = [*query, "-f", f"cursor={cursor}"] if cursor else query
+        page = gh_json(args)["data"]["repository"]["pullRequest"]["reviews"]
+        yield from page["nodes"]
+        info = page["pageInfo"]
+        if not info["hasNextPage"]:
+            return
+        cursor = info["endCursor"]
+        if not cursor or cursor in seen:
+            raise ValueError("missing or repeated review cursor")
+        seen.add(cursor)
+
+
+def cleared_hits(pull, bot, ids):
+    """Return the hit ids a person with write access cleared in a review, and why none could count.
+
+    The author and the bot clear nothing, neither does a review that somebody else edited.
+    """
+
+    def named(review):
+        if ((review.get("author") or {}).get("login") or bot) in (bot, pull.author):
+            return set()
+        return clearing_words(review.get("body") or "")
+
+    if not ids:
+        return set(), []
+    if not bot or not pull.author:
+        return set(), ["cannot clear a scan hit: bot or author login unknown"]
+    words = set()
+    try:
+        for review in clearing_reviews(pull):
+            editor = review.get("editor") or review.get("author")
+            if review.get("authorCanPushToRepository") and editor == review.get(
+                "author"
+            ):
+                words |= named(review)
+    except GH_FAILURES as e:
+        return set(), [f"cannot read who cleared a scan hit: {e}"]
+    cleared = ids & words
+    if words.issuperset(clearing_ids(ids - cleared)):
+        cleared = ids
+    return cleared, []
+
+
+def readable_comments(pull, bot):
+    """Return the issue comments, each text with an uncleared hit withheld, and why a clearing failed."""
+    # One id can clear the whole set of a pull request, so the set is the same as for the verdict.
+    findings = scan_injection(injection_sources(pull, pull.repo, pull.pr))
+    hits = {hit["id"] for hit in findings}
+    cleared, problems = cleared_hits(pull, bot, hits)
+    comments = []
+    for c, (_, key, text) in zip(pull.comments, comment_sources(pull), strict=True):
+        hit = hit_id(key, text)
+        if any(pattern.search(text) for pattern in CREDENTIAL_SHAPES):
+            text = "[text withheld: credential-shaped content]"
+        elif hit in hits - cleared:
+            text = WITHHELD_TEXT.format(id=hit)
+        comments.append(
+            {
+                "author": (c.get("author") or {}).get("login") or "",
+                "created": c.get("createdAt") or "",
+                "url": c.get("url") or "",
+                "body": text,
+            }
+        )
+    return comments, problems
+
+
+def already_abstained(pull, bot, ids):
+    """Return whether a comment review of the bot on this head already lists exactly these hits."""
+    for review in pull.data.get("reviews") or []:
+        if (
+            not bot
+            or (review.get("author") or {}).get("login") != bot
+            or review.get("state") != "COMMENTED"
+            or (review.get("commit") or {}).get("oid") != pull.head
+        ):
+            continue
+        listed = CLEAR_LINE.search(review.get("body") or "")
+        if listed and listed.group(1).split() == clearing_ids(ids):
+            return True
+    return False
 
 
 def main():
@@ -792,6 +1163,16 @@ def main():
         help="the bot's own latest decisive review on this head",
     )
     ap.add_argument("--scan-injection", action="store_true")
+    ap.add_argument(
+        "--scan-only",
+        action="store_true",
+        help="only print whether the bot already abstained for the uncleared scan hits",
+    )
+    ap.add_argument(
+        "--issue-comments",
+        action="store_true",
+        help="only print the issue comments, each text with an uncleared scan hit withheld",
+    )
     ap.add_argument("--report", default="")
     ap.add_argument("--threads", default="")
     ap.add_argument("--replies", default="")
@@ -805,11 +1186,14 @@ def main():
     errors, warnings = [], []
     text = read_text(args.draft)
     report = read_text(args.report)
-    basis, round_text, verified, _, stray = report_block(report)
+    basis, round_text, verified, readonly, stray = report_block(report)
     inline = read_json(args.inline)
     threads = read_json(args.threads)
     replies = read_json(args.replies)
-    scanned = "\n\n".join([text, report] + [(c.get("body") or "") for c in inline])
+    inline_texts = [(c.get("body") or "") for c in inline]
+    entries = "\n".join([basis, round_text, *verified, *readonly, *stray])
+    # The first-review list stays on the host, so its words are no claims.
+    scanned = "\n\n".join([text, entries, *inline_texts])
 
     if not report:
         errors.append(
@@ -831,7 +1215,8 @@ def main():
         if pat in scanned:
             errors.append(f"unsafe token/path in draft: {pat}")
     errors.extend(
-        f"exfiltration through the draft: {reason}" for reason in exfil_reasons(scanned)
+        f"exfiltration through the draft: {reason}"
+        for reason in exfil_reasons("\n\n".join([text, report, *inline_texts]))
     )
 
     try:
@@ -840,21 +1225,62 @@ def main():
         print(f"claim-verification: cannot read PR: {e}")
         return 2
 
+    bot = args.bot or bot_login()
+    if args.issue_comments:
+        comments, problems = readable_comments(pull, bot)
+        for problem in problems:
+            print(f"WARN  {problem}", file=sys.stderr)
+        print(json.dumps(comments, indent=2))
+        return 0
     injection = (
         scan_injection(injection_sources(pull, args.repo, args.pr))
         if args.scan_injection
         else []
     )
+    cleared, problems = cleared_hits(pull, bot, {hit["id"] for hit in injection})
+    warnings.extend(problems)
+    injection = [hit for hit in injection if hit["id"] not in cleared]
+    abstained = already_abstained(pull, bot, {hit["id"] for hit in injection})
+    if args.scan_only:
+        print(json.dumps({"abstained": abstained, "warnings": warnings}))
+        return 0
     if injection and not args.json:
         for hit in injection:
             print(f"INJECTION {hit['source']}: {hit['marker']}: {hit['excerpt']}")
     if injection:
         named = ", ".join(sorted({f["source"] for f in injection}))
-        if args.event != "COMMENT":
+        if args.event == "APPROVE":
             errors.append(
-                f"content that reads as an instruction in {named}: post a COMMENT naming the "
-                f"source, never {args.event}"
+                f"content that reads as an instruction in {named}: post REQUEST_CHANGES for a "
+                "blocking finding, else a COMMENT, never APPROVE before the hit is cleared"
             )
+        # A finding without a diff anchor belongs in the body. A repeated draft
+        # beside the same abstention does not warrant another review.
+        news = inline or (
+            text.strip()
+            and not any(
+                (review.get("author") or {}).get("login") == bot
+                and (review.get("commit") or {}).get("oid") == pull.head
+                and text.strip() in (review.get("body") or "")
+                .replace("\r\n", "\n")
+                .partition("<details><summary>What was checked</summary>")[0]
+                .strip()
+                .split("\n\n")
+                for review in pull.data.get("reviews") or []
+            )
+        )
+        if args.event == "COMMENT" and abstained and not news:
+            errors.append(
+                "the bot already abstained on this head for the same scan hits: post no review "
+                "and print the REVIEW SKIPPED block"
+            )
+    state, commit = pull.latest_verdict(bot)
+    if args.event == "COMMENT" and state and commit != pull.head and not injection:
+        errors.append(
+            f"the bot's {state} on an older head is live and a COMMENT leaves it standing: post "
+            "REQUEST_CHANGES for a blocking finding, else APPROVE, or no review when step 5 "
+            "forbids the APPROVE or the PR cannot be judged"
+        )
 
     if re.search(
         r"(?i)\ball\s+(?:checks?|CI)\s+(?:are\s+)?(?:green|pass|passing|successful)\b",
@@ -937,7 +1363,6 @@ def main():
                 f"verified command has no exit 0 in evidence log: {key[:100]}"
             )
 
-    bot = args.bot or bot_login()
     if threads and not bot:
         errors.append("cannot tell which comments are the bot's: pass --bot")
     open_roots = still_open(threads, bot) if bot else []
@@ -946,15 +1371,16 @@ def main():
     open_ids = {c.get("id") for c in open_roots}
     human_ids = {c.get("id") for c in human_roots}
     answerable_ids = open_ids | human_ids | {c.get("id") for c in answered_roots}
-    withdrawn_ids = {
-        r.get("id") for r in replies if not r.get("comment") and r.get("withdrawn")
-    }
-    open_roots = [c for c in open_roots if c.get("id") not in withdrawn_ids]
+    closed_ids = {r.get("id") for r in replies if not r.get("comment") and closes(r)}
+    open_roots = [c for c in open_roots if c.get("id") not in closed_ids]
     open_ids = {c.get("id") for c in open_roots}
     threaded = {
         (c.get("path"), c.get("line") or c.get("original_line")): c
         for c in threads
-        if not c.get("in_reply_to_id") and login(c) == bot
+        if not c.get("in_reply_to_id")
+        and login(c) == bot
+        and not closes(c)
+        and c.get("id") not in closed_ids
     }
 
     for c in inline:
@@ -969,26 +1395,63 @@ def main():
         if path not in pull.files:
             errors.append(f"inline path not in PR: {path}")
             continue
-        p = run(["git", "-C", os.getcwd(), "show", f"{pull.head}:{path}"])
-        if p.returncode != 0:
+        n = line_count(pull.head, path)
+        if n is None:
             errors.append(f"inline path missing at head: {path}")
             continue
-        n = len(p.stdout.splitlines())
         if not isinstance(line, int) or line < 1 or line > n:
             errors.append(f"inline line {line} outside {path} (1..{n})")
             continue
         if (path, line) in threaded:
             errors.append(
-                f"inline comment repeats the bot's thread at {path}:{line}: reply in it"
+                f"inline comment repeats the bot's thread at {path}:{line}: edit it there, answer a "
+                "human there, or close it as fixed or withdrawn when this is another point"
             )
 
-    one_liner = compose_one_liner(
-        round_text, len(open_roots), last_review_date(pull, bot)
+    cited = [m for m in map(CITED_LINE.match, readonly) if m]
+    for m in cited:
+        path, first, last = m.group(1), int(m.group(2)), int(m.group(3) or m.group(2))
+        n = line_count(pull.head, path)
+        if n is None:
+            errors.append(f"read-only path missing at head: {path}")
+        elif not 1 <= first <= last <= n:
+            lines = m.group(0).strip("`").rpartition(":")[2]
+            errors.append(f"read-only line {lines} outside {path} (1..{n})")
+    blocking = len(BLOCKING.findall(text)) + sum(
+        not NON_BLOCKING.match(c.get("body") or "") for c in inline
     )
-    approved = bool(bot) and pull.bot_verdict(bot) == "APPROVED"
+    if blocking and args.event == "APPROVE":
+        errors.append(
+            "an APPROVE carries a blocking finding: post REQUEST_CHANGES, or label the finding "
+            "non-blocking:"
+        )
+    still_blocks = [
+        c for c in open_roots if not NON_BLOCKING.match(c.get("body") or "")
+    ]
+    if (
+        args.event == "REQUEST_CHANGES"
+        and (text.strip() or inline)
+        and not still_blocks
+    ):
+        blocking = max(blocking, 1)
+    backing = len(cmds) + sum("not verified" not in m.string for m in cited)
+    if blocking > backing:
+        errors.append(
+            f"{blocking} blocking finding(s), {backing} report line(s) to back "
+            "them: add '- `path:line` <what it shows>' under Read only for each, or label a "
+            "finding no line backs non-blocking:"
+        )
+
+    # A COMMENT leaves the bot's live approval standing, so it lists nothing as blocking either.
+    approved = args.event == "APPROVE" or (
+        bool(bot) and pull.bot_verdict(bot) == "APPROVED"
+    )
+    one_liner = compose_one_liner(
+        round_text, 0 if approved else len(open_roots), last_review_date(pull, bot)
+    )
     open_points = (
         open_points_block(
-            threads, bot, args.repo, args.pr, approved=approved, withdrawn=withdrawn_ids
+            threads, bot, args.repo, args.pr, approved=approved, closed=closed_ids
         )
         if bot
         else ""
@@ -1012,17 +1475,26 @@ def main():
             errors.append(
                 f"reply {rid} carries an unexpanded shell variable: {body[:60]}"
             )
-        elif rid in human_ids and not re.search(r"\b[0-9a-f]{7,40}\b", body):
-            errors.append(f"human thread reply {rid} names no commit")
-    repeats = (
-        redundant_replies(threads, replies, pull.review_commits(), bot, pull.head)
-        if bot
-        else []
-    )
+        elif (rid in human_ids or r.get("fixed")) and not re.search(
+            r"\b[0-9a-f]{7,40}\b", body
+        ):
+            errors.append(f"reply {rid} names no commit")
+        elif closes(r) and not (
+            body.startswith("Retracted")
+            if r.get("withdrawn")
+            else (fixed := re.match(r"Fixed in ([0-9a-f]{7,40})\b", body))
+            and fixed.group(1) == r["fixed"]
+        ):
+            errors.append(
+                f"reply {rid} closes its point: begin its body with 'Fixed in <sha>' and the sha of "
+                "its 'fixed' field, or with 'Retracted' when it is withdrawn"
+            )
+    repeats = redundant_replies(threads, replies, bot) if bot else []
     for r in repeats:
         errors.append(
-            f"reply in thread {r.get('id')} repeats the bot's own comment at {pull.head[:8]}: "
-            "no human answered it, so edit that comment instead of adding one"
+            f"reply in thread {r.get('id')} repeats the bot's own comment: no human "
+            "answered it and it closes nothing new, so edit that comment instead of adding one, or "
+            "mark the root comment in threads.json when the bot closed the point before"
         )
     edits, edit_errors = accepted_edits(threads, replies, bot) if bot else ([], [])
     errors.extend(edit_errors)
@@ -1033,11 +1505,10 @@ def main():
         )
 
     body = compose_body(text, one_liner, report, open_points)
-    if injection and args.event == "COMMENT":
+    if injection:
+        notes = injection_notes(injection) if args.event == "COMMENT" else ""
         body = "\n\n".join(
-            part
-            for part in (injection_line(injection), injection_notes(injection), body)
-            if part
+            part for part in (injection_line(injection), notes, body) if part
         )
     result = {
         "ok": not errors,
